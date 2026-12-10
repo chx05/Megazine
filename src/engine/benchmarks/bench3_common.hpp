@@ -2,5 +2,5 @@
 
 Db open_db()
 {
-	return Db::open("bench3.db", { .page_size = 4096 * 16, . });
+	return Db::open("bench3.db", { .page_size = 4096 * 16 });
 }

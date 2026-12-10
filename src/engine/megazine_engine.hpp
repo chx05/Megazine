@@ -767,42 +767,56 @@ struct DiffBuffer
 		return map.refs[page_index];
 	}
 
-	void flush_diffs_to_commit_file(file_descriptor_t last_commit_fd, char const* last_commit_filename, DbConfig const* config) const
+	// In DiffBuffer:
+	void flush_diffs_to_commit_file(file_descriptor_t* last_commit_fd, char const* last_commit_filename, DbConfig const* config) const
 	{
-		// counting pages
 		uint64_t pages_count = 0;
-		for (auto i = 0; i < map.flags.count; i++)
+		for (uint64_t i = 0; i < map.flags.count; i++)
 			if (map.flags.buffer[i].raw() == PageFlag::modified)
 				pages_count++;
 
-		// TODO avoid allocation here
 		auto dest_size =
-			+ sizeof(uint64_t) // total pages count
-			+ sizeof(uint64_t) // diffed pages count
-			+ (pages_count * sizeof(uint64_t) + pages_count * config->page_size)
-			; // indices + contents
+			+sizeof(uint64_t)
+			+ sizeof(uint64_t)
+			+ (pages_count * sizeof(uint64_t) + pages_count * config->page_size);
 
 		auto dest = new uint8_t[dest_size];
 		uint64_t cursor = 0;
 
-		write_u64(dest, &cursor, count());     // total pages count
-		write_u64(dest, &cursor, pages_count); // diffed pages count
+		write_u64(dest, &cursor, count());
+		write_u64(dest, &cursor, pages_count);
 
-		// writing all page indices
-		for (auto i = 0; i < map.flags.count; i++)
+		for (uint64_t i = 0; i < map.flags.count; i++)
 			if (map.flags.buffer[i].raw() == PageFlag::modified)
 				write_u64(dest, &cursor, i);
 
-		// writing all page contents
-		for (auto i = 0; i < map.flags.count; i++)
+		for (uint64_t i = 0; i < map.flags.count; i++)
 			if (map.flags.buffer[i].raw() == PageFlag::modified)
 				write_buffer(dest, &cursor, map.refs.buffer[i], config->page_size);
 
 		if (config->commit_atomically)
+		{
 			atomic_write_file(last_commit_filename, dest, dest_size);
+		}
 		else
-			write_all_file(last_commit_fd, dest, dest_size);
-		
+		{
+			if (*last_commit_fd == INVALID_HANDLE_VALUE)
+			{
+				*last_commit_fd = CreateFileA(
+					last_commit_filename,
+					GENERIC_READ | GENERIC_WRITE,
+					FILE_SHARE_READ,
+					NULL,
+					CREATE_ALWAYS,
+					FILE_ATTRIBUTE_NORMAL,
+					NULL
+				);
+			}
+
+			if (*last_commit_fd != INVALID_HANDLE_VALUE)
+				write_all_file(*last_commit_fd, dest, dest_size);
+		}
+
 		delete[] dest;
 	}
 };
@@ -1026,6 +1040,16 @@ struct ThreadMap
 			.buffer = buffer,
 		};
 	}
+
+	void drop()
+	{
+		if (buffer == nullptr)
+			return;
+
+		delete[] buffer;
+		buffer = nullptr;
+		count = 0;
+	}
 };
 
 
@@ -1101,20 +1125,25 @@ struct Db
 {
 	DbConfig config;
 
-	char const* filename;
+	char const* filename = nullptr;
 	file_descriptor_t fd = INVALID_HANDLE_VALUE;
 
-	char const* last_commit_filename;
+	char const* last_commit_filename = nullptr;
 	// IMPORTANT: this is only used when config.commit_atomically=false
 	file_descriptor_t last_commit_fd = INVALID_HANDLE_VALUE;
 	
-	RootsPool roots_pool;
-	PotentiallyAtomic<Root*> root;
-	PotentiallyAtomic<epoch_t> epoch;
+	RootsPool roots_pool = {};
+	PotentiallyAtomic<Root*> root = PotentiallyAtomic<Root*>::create(nullptr);
+	PotentiallyAtomic<epoch_t> epoch = PotentiallyAtomic<epoch_t>::create(0);
 
-	ThreadMap thread_map;
+	ThreadMap thread_map = {};
 
-	// TODO put threads_count inside config instead
+	
+	uint64_t file_size()
+	{
+		return root.acquire()->paged_buffer.count() * config.page_size;
+	}
+
 	static Db open(char const* filename, DbConfig config)
 	{
 		auto master_file_existed_before_opening_fd = file_exists(filename);
@@ -1128,51 +1157,53 @@ struct Db
 			NULL
 		);
 
-		// TODO avoid using strlen here, use ptr+len strings instead
 		auto last_commit_filename_len = strlen(filename) + strlen(config.postfix_for_temp_commit_file);
 		auto last_commit_filename = new char[last_commit_filename_len + 1];
 		snprintf(last_commit_filename, last_commit_filename_len + 1, "%s%s", filename, config.postfix_for_temp_commit_file);
 
 		if (file_exists(last_commit_filename))
 		{
-			// we ignore the last commit if the master file did not exist on db open
-			// the useless commit file will be deleted as well after this
 			if (master_file_existed_before_opening_fd)
 			{
-				// easier to understand by taking a look at flush_diffs_to_commit_file
-				uint64_t last_commit_size;
+				uint64_t last_commit_size = 0;
 				auto last_commit = read_all_file(last_commit_filename, &last_commit_size);
-				auto last_commit_u64 = (uint64_t const*)last_commit;
-				auto total_pages_count = last_commit_u64[0];
-				auto diff_pages_count = last_commit_u64[1];
-				auto indices = &last_commit_u64[2];
-				auto contents = (uint8_t const*)(
-					&indices[diff_pages_count]
-				);
+				if (last_commit != nullptr)
+				{
+					constexpr uint64_t header_size = 2 * sizeof(uint64_t);
+					uint64_t entry_size = sizeof(uint64_t) + config.page_size;
 
-				resize_file(fd, total_pages_count, &config);
+					if (last_commit_size >= header_size)
+					{
+						auto last_commit_u64 = (uint64_t const*)last_commit;
+						auto total_pages_count = last_commit_u64[0];
+						auto diff_pages_count = last_commit_u64[1];
+						uint64_t payload_size = last_commit_size - header_size;
 
-				for (auto i = 0; i < diff_pages_count; i++)
-					write_page_to_file(fd, indices[i], &contents[i * config.page_size], &config);
+						if (entry_size > 0
+							&& diff_pages_count <= payload_size / entry_size
+							&& diff_pages_count * entry_size == payload_size)
+						{
+							auto indices = &last_commit_u64[2];
+							auto contents = (uint8_t const*)(&indices[diff_pages_count]);
 
-				delete[] last_commit;
+							resize_file(fd, total_pages_count, &config);
+
+							for (uint64_t i = 0; i < diff_pages_count; i++)
+							{
+								if (indices[i] < total_pages_count)
+									write_page_to_file(fd, indices[i], &contents[i * config.page_size], &config);
+							}
+
+							FlushFileBuffers(fd);
+						}
+					}
+
+					delete[] last_commit;
+				}
 			}
 
-			std::remove(last_commit_filename);
+			DeleteFileA(last_commit_filename);
 		}
-
-		file_descriptor_t last_commit_fd =
-			config.commit_atomically
-			? INVALID_HANDLE_VALUE
-			: CreateFileA(
-				last_commit_filename,
-				GENERIC_READ | GENERIC_WRITE,
-				FILE_SHARE_READ,
-				NULL,
-				CREATE_ALWAYS,
-				FILE_ATTRIBUTE_NORMAL,
-				NULL
-			);
 
 		LARGE_INTEGER file_size_result;
 		GetFileSizeEx(fd, &file_size_result);
@@ -1186,33 +1217,47 @@ struct Db
 
 		return {
 			.config = config,
-
 			.filename = filename,
 			.fd = fd,
-
 			.last_commit_filename = last_commit_filename,
-			.last_commit_fd = last_commit_fd,
-
+			.last_commit_fd = INVALID_HANDLE_VALUE, // opened lazily on first non-atomic commit
 			.roots_pool = roots_pool,
-			.root = first_root,
+			.root = PotentiallyAtomic<Root*>::create(first_root),
 			.epoch = starting_epoch,
 			.thread_map = thread_map
 		};
 	}
 
-	uint64_t file_size()
-	{
-		return root.acquire()->paged_buffer.count() * config.page_size;
-	}
-
 	void close()
 	{
-		roots_pool.drop();
-
 		if (is_filedescriptor_valid())
 		{
+			auto current_root = root.load_relaxed();
+			if (current_root != nullptr)
+			{
+				current_root->paged_buffer.apply_to_master_file(fd, &config);
+				FlushFileBuffers(fd);
+			}
+
 			CloseHandle(fd);
 			fd = INVALID_HANDLE_VALUE;
+		}
+
+		root.store_relaxed(nullptr);
+		roots_pool.drop();
+		thread_map.drop();
+
+		if (last_commit_fd != INVALID_HANDLE_VALUE)
+		{
+			CloseHandle(last_commit_fd);
+			last_commit_fd = INVALID_HANDLE_VALUE;
+		}
+
+		if (last_commit_filename != nullptr)
+		{
+			DeleteFileA(last_commit_filename);
+			delete[] last_commit_filename;
+			last_commit_filename = nullptr;
 		}
 	}
 
@@ -1224,20 +1269,23 @@ struct Db
 	TrxR trx_r(thread_id_t thread_id)
 	{
 		auto slot = &thread_map.buffer[thread_id].aligned_value;
-		
-		// take the first root that is not being discarded in that same moment
+		assert(slot->root_in_use.load_relaxed() == nullptr); // catch overlapping txns on same thread_id
+
+		// Pin root_in_use and guard current_epoch=0 BEFORE reading current_root->epoch_stamp
+		// so RootsPool::alloc_root cannot drop/recycle current_root (ABA) mid-read.
 		Root* current_root;
 		for (;;)
 		{
 			current_root = root.acquire();
-			// announce
-			slot->current_epoch.store_seq_cst(current_root->epoch_stamp);
+			slot->current_epoch.store_seq_cst(0);
 			slot->root_in_use.store_seq_cst(current_root);
-			// if the root changed in between, the writer may have missed the announcement -> retry
 			if (root.load_seq_cst() == current_root)
+			{
+				slot->current_epoch.store_seq_cst(current_root->epoch_stamp);
 				break;
+			}
 		}
-		
+
 		return {
 			.root = current_root,
 			.db_ref = this,
@@ -1335,7 +1383,7 @@ void TrxW::close()
 	// persist commit to disk before publishing
 	// TODO
 	// implement disk-commit atomicity via checksum, without fsync
-	diffs.flush_diffs_to_commit_file(trx_r.db_ref->last_commit_fd, trx_r.db_ref->last_commit_filename, db_config());
+	diffs.flush_diffs_to_commit_file(&trx_r.db_ref->last_commit_fd, trx_r.db_ref->last_commit_filename, db_config());
 
 	// NEEDED: Publish new_root and release our base_root pin BEFORE checking is_oldest_trx.
 	// Once root.swap_seq_cst(new_root) completes, no new TrxR can ever acquire < new_epoch,

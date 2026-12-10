@@ -230,11 +230,11 @@ int main()
     }
 
     {
-        /*auto trx = db.trx_r(0);
+        auto trx = db.trx_r(0);
         DEFER_close(trx);
 
         auto first_page = (uint64_t const*)trx.get_page(0);
-        std::cout << first_page[0] << " " << first_page[1] << '\n';*/
+        std::cout << first_page[0] << " " << first_page[1] << '\n';
     }
 
     {
