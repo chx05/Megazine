@@ -36,6 +36,15 @@
     <ClCompile Include="benchmarks\bench2b.cpp">
       <Filter>Benchmarks</Filter>
     </ClCompile>
+    <ClCompile Include="benchmarks\bench3.cpp">
+      <Filter>Benchmarks</Filter>
+    </ClCompile>
+    <ClCompile Include="benchmarks\gen_bench3_db.cpp">
+      <Filter>Benchmarks</Filter>
+    </ClCompile>
+    <ClCompile Include="benchmarks\bench3_common.hpp">
+      <Filter>Benchmarks</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <None Include="test">

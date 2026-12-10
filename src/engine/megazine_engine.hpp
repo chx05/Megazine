@@ -217,6 +217,31 @@ struct DbConfig
 	uint32_t threads_count = 1;
 };
 
+struct ThreadLocalOverlappedEvent
+{
+	HANDLE handle;
+
+	ThreadLocalOverlappedEvent()
+		: handle(CreateEventA(NULL, TRUE, FALSE, NULL))
+	{
+	}
+
+	~ThreadLocalOverlappedEvent()
+	{
+		if (handle != NULL)
+		{
+			CloseHandle(handle);
+			handle = NULL;
+		}
+	}
+};
+
+inline HANDLE get_thread_local_io_event()
+{
+	thread_local ThreadLocalOverlappedEvent event;
+	return event.handle;
+}
+
 bool read_page_from_file(file_descriptor_t fd, page_index_t page_index, void* dest_buffer, DbConfig const* config)
 {
 	auto file_offset = page_index * config->page_size;
@@ -224,25 +249,24 @@ bool read_page_from_file(file_descriptor_t fd, page_index_t page_index, void* de
 	OVERLAPPED ov = { 0 };
 	ov.Offset = (DWORD)(file_offset);
 	ov.OffsetHigh = (DWORD)(file_offset >> 32);
-	ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
-	if (ov.hEvent == 0)
+	ov.hEvent = get_thread_local_io_event();
+	if (ov.hEvent == NULL)
 		return false;
 
 	DWORD bytes = 0;
 	BOOL ok = ReadFile(fd, dest_buffer, (DWORD)config->page_size, &bytes, &ov);
-	if (!ok)
+	if (!ok && GetLastError() == ERROR_IO_PENDING)
 	{
-		if (GetLastError() == ERROR_IO_PENDING)
-		{
-			// wait synchronously for this specific thread's operation
-			ok = GetOverlappedResult(fd, &ov, &bytes, TRUE);
-		}
+		// wait synchronously for this specific thread's operation
+		ok = GetOverlappedResult(fd, &ov, &bytes, TRUE);
 	}
 
-	CloseHandle(ov.hEvent);
 	return ok && (bytes == config->page_size);
 }
 
+// Keep FILE_FLAG_OVERLAPPED on fd so concurrent TrxR reads don't serialize on the OS handle lock.
+// A thread_local manual-reset event avoids CreateEvent/CloseHandle per page while remaining safe
+// across concurrent I/O and completing in 1 syscall when buffered writes finish synchronously.
 bool write_page_to_file(file_descriptor_t fd, page_index_t page_index, void const* source_buffer, DbConfig const* config)
 {
 	auto file_offset = page_index * config->page_size;
@@ -250,9 +274,18 @@ bool write_page_to_file(file_descriptor_t fd, page_index_t page_index, void cons
 	OVERLAPPED ov = { 0 };
 	ov.Offset = (DWORD)(file_offset);
 	ov.OffsetHigh = (DWORD)(file_offset >> 32);
+	ov.hEvent = get_thread_local_io_event();
+	if (ov.hEvent == NULL)
+		return false;
 
 	DWORD bytes = 0;
-	return WriteFile(fd, source_buffer, (DWORD)config->page_size, &bytes, &ov);
+	BOOL ok = WriteFile(fd, source_buffer, (DWORD)config->page_size, &bytes, &ov);
+	if (!ok && GetLastError() == ERROR_IO_PENDING)
+	{
+		ok = GetOverlappedResult(fd, &ov, &bytes, TRUE);
+	}
+
+	return ok && (bytes == config->page_size);
 }
 
 void write_all_file(file_descriptor_t fd, const void* data, uint64_t size)
@@ -674,6 +707,25 @@ struct PagedBuffer
 	{
 		return map.refs[page_index];
 	}
+
+	// Runs after new_root is published and only when no epoch < new_root->epoch_stamp is active.
+	// Transitions flushed pages from modified -> loaded (instead of not_loaded + dropping arena)
+	// because active new_root readers may already be reading these buffers concurrently, while
+	// future TrxW merges only copy PageFlag::modified pages.
+	void apply_to_master_file(file_descriptor_t fd, DbConfig const* config)
+	{
+		if (!resize_file(fd, count(), config))
+			return;
+
+		for (uint64_t i = 0; i < map.count; i++)
+		{
+			if (map.flags[i].acquire() == PageFlag::modified)
+			{
+				if (write_page_to_file(fd, i, map.refs[i], config))
+					map.flags[i].release(PageFlag::loaded);
+			}
+		}
+	}
 };
 
 struct DiffBuffer
@@ -752,26 +804,6 @@ struct DiffBuffer
 			write_all_file(last_commit_fd, dest, dest_size);
 		
 		delete[] dest;
-	}
-
-	void apply_to_master_file(file_descriptor_t fd, DbConfig const* config)
-	{
-		resize_file(fd, count(), config);
-
-		for (auto i = 0; i < map.flags.count; i++)
-			if (map.flags.buffer[i].raw() == PageFlag::modified)
-			{
-				*map.flags.buffer[i].raw_mut() = PageFlag::not_loaded;
-				write_page_to_file(fd, i, map.refs.buffer[i], config);
-			}
-
-		// TODO
-		// idk rethink this
-		// instead of dropping, the chain should be pruned
-		// to leave only one node
-		auto capacity_per_node = arena.capacity_per_node;
-		arena.drop();
-		arena = StableArena<uint8_t>::create(capacity_per_node);
 	}
 };
 
@@ -1018,37 +1050,48 @@ struct RootsPool
 
 	Root* alloc_root(ThreadMap const* thread_map_ref)
 	{
+		Root* reusable_root = nullptr;
+
 		auto node = pool.last_node.raw();
 		while (node != nullptr)
 		{
-			for (auto i = 0; i < node->len.raw(); i++)
+			for (uint64_t i = 0; i < node->len.raw(); i++)
 			{
 				auto root_ref = &node->buffer[i];
+
+				// Already dropped in an earlier cleanup pass; safe to reuse without rescanning thread_map
+				if (root_ref->paged_buffer.map.refs == nullptr)
+				{
+					if (reusable_root == nullptr)
+						reusable_root = root_ref;
+					continue;
+				}
+
 				bool root_ref_is_still_in_use = false;
-				for (auto j = 0; j < thread_map_ref->count; j++)
+				for (uint64_t j = 0; j < thread_map_ref->count; j++)
 				{
 					// this is thread safe only as long as there is one write transaction only
-					if (thread_map_ref->buffer[j].aligned_value.root_in_use.acquire() == root_ref)
+					if (thread_map_ref->buffer[j].aligned_value.root_in_use.load_seq_cst() == root_ref)
 					{
 						root_ref_is_still_in_use = true;
 						break;
 					}
 				}
 
-				if (root_ref_is_still_in_use == false)
+				if (!root_ref_is_still_in_use)
 				{
-					// TODO
-					// find some clever way to cleanup ALL dead roots instead of just the chosen one
-					// and to do it even without creating a write transaction.
-					// for example freed roots should be put in a list
-					// and the list used here instead of the cleanup
-					root_ref->drop(); // cleanup first
-					return root_ref;
+					// TODO: optionally also reclaim dead roots without needing a write transaction
+					root_ref->drop();
+					if (reusable_root == nullptr)
+						reusable_root = root_ref;
 				}
 			}
 
 			node = node->previous_node;
 		}
+
+		if (reusable_root != nullptr)
+			return reusable_root;
 
 		return pool.non_concurrent_alloc_many(1);
 	}
@@ -1207,12 +1250,18 @@ struct Db
 		return TrxW::create(trx_r(thread_id));
 	}
 
-	bool is_youngest_trx(epoch_t trx_epoch)
+	// NEEDED: Must be called ONLY AFTER publishing new_root (root.swap_seq_cst(new_root))
+	// and closing the writer's base trx_r. Checking before publishing (even checking == 1)
+	// still leaves a window where a new TrxR grabs the old root after the scan or during
+	// apply_to_master_file, then lazy-loads overwritten/truncated pages from the master file.
+	// load_seq_cst() pairs with TrxR's store_seq_cst() + root_in_use check so any reader
+	// pinned to an older root (< new_epoch) is guaranteed visible here.
+	bool is_oldest_trx(epoch_t new_epoch)
 	{
-		for (auto i = 0; i < thread_map.count; i++)
-			if (thread_map.buffer[i].aligned_value.current_epoch.load_relaxed() < trx_epoch)
+		for (uint64_t i = 0; i < thread_map.count; i++)
+			if (thread_map.buffer[i].aligned_value.current_epoch.load_seq_cst() < new_epoch)
 				return false;
-		
+
 		return true;
 	}
 };
@@ -1267,7 +1316,7 @@ void TrxW::close()
 	auto new_root = trx_r.db_ref->roots_pool.alloc_root(&trx_r.db_ref->thread_map);
 	auto base_map = &trx_r.root->paged_buffer.map;
 
-	// merge: copy into the diff every page that the base root has loaded
+	// merge: copy into the diff every page that the base root has modified
 	// and that this transaction did not modify
 	for (uint64_t i = 0; i < diffs.map.flags.count; i++)
 	{
@@ -1283,19 +1332,21 @@ void TrxW::close()
 		*diffs.map.flags[i].raw_mut() = PageFlag::modified;
 	}
 
-	// persist commit to disk
+	// persist commit to disk before publishing
 	// TODO
 	// implement disk-commit atomicity via checksum, without fsync
 	diffs.flush_diffs_to_commit_file(trx_r.db_ref->last_commit_fd, trx_r.db_ref->last_commit_filename, db_config());
-	if (trx_r.db_ref->is_youngest_trx(trx_r.root->epoch_stamp))
-		diffs.apply_to_master_file(trx_r.db_ref->fd, db_config());
 
-	// deliberately not dropping diffbuffer
-	auto new_epoch = trx_r.db_ref->epoch.increment();
+	// NEEDED: Publish new_root and release our base_root pin BEFORE checking is_oldest_trx.
+	// Once root.swap_seq_cst(new_root) completes, no new TrxR can ever acquire < new_epoch,
+	// making the subsequent master-file flush safe against concurrent older readers.
+	auto db = trx_r.db_ref;
+	auto new_epoch = db->epoch.increment();
 	*new_root = Root::consume(new_epoch, diffs);
-	trx_r.db_ref->root.swap_seq_cst(new_root);
-
-	// release the base root only after publishing
+	db->root.swap_seq_cst(new_root);
 	trx_r.close();
+
+	if (db->is_oldest_trx(new_epoch))
+		new_root->paged_buffer.apply_to_master_file(db->fd, &db->config);
 }
 
