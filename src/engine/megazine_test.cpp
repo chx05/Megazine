@@ -230,11 +230,11 @@ int main()
     }
 
     {
-        auto trx = db.trx_r(0);
-        DEFER_close(trx);
+        //auto trx = db.trx_r(0);
+        //DEFER_close(trx);
 
-        auto first_page = (uint64_t const*)trx.get_page(0);
-        std::cout << first_page[0] << " " << first_page[1] << '\n';
+        //auto first_page = (uint64_t const*)trx.get_page(0);
+        //std::cout << first_page[0] << " " << first_page[1] << '\n';
     }
 
     {
@@ -253,7 +253,7 @@ int main()
         //auto last_page_index = trx.push_page();
         //auto last_page_mut = (uint64_t*)trx.get_mut_page(last_page_index);
 
-        //last_page_mut[0] = 123;
+        //last_page_mut[0] = 1010;
 
         ////auto first_page = (uint64_t const*)trx.get_page(0);
         //auto last_page = (uint64_t const*)trx.get_page(last_page_index);

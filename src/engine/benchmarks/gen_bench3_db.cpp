@@ -1,8 +1,7 @@
-#include "..\megazine_engine.hpp"
-#include 
+#include "bench3_common.hpp"
 
 int main()
 {
-	auto db = Db::open("", { .page_size = PAGE_SIZE });
+	auto db = open_db();
 	return 0;
 }

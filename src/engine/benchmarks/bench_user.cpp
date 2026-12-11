@@ -661,7 +661,7 @@ void entry_point(int argc, char** argv)
             .initial_pages_capacity_writer = 512*10,
             .initial_roots_pool_capacity = 100,
 
-            .commit_atomically = cfg.sync,
+            .enforce_commit_durability = cfg.sync,
             .threads_count = 1 + cfg.threads
         });
     }
