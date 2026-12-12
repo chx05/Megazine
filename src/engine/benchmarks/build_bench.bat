@@ -6,3 +6,4 @@
 
 @g++ gen_bench3_db.cpp -march=native -I. -L. -lntdll -lwinmm -pthread -std=c++20 -o gen_bench3_db.exe -O3 -DNDEBUG
 @g++ bench3.cpp -march=native -I. -L. -lntdll -lwinmm -pthread -std=c++20 -o bench3.exe -O3 -DNDEBUG
+@g++ bench_wms.cpp -march=native -I. -L. -lntdll -lwinmm -pthread -std=c++20 -o bench_wms.exe -O3 -DNDEBUG

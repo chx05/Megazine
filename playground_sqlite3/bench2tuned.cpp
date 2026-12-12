@@ -21,7 +21,7 @@
 #include <sqlite3.h>
 
 constexpr size_t USERNAME_LEN = 8;
-constexpr size_t NUM_USERS = 1'000'000;
+constexpr size_t NUM_USERS = 100'000;
 constexpr size_t NUM_QUERIES = 1'000;
 
 // Same page size as the megazine benchmark (SQLite default is 4096)
