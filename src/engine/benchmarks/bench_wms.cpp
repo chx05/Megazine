@@ -9,7 +9,7 @@
 
 #include "../megazine_engine.hpp"
 
-constexpr bool GRANULAR_TRX = true;
+constexpr bool GRANULAR_TRX = false;
 constexpr bool ENFORCE_COMMIT_DURABILITY = false;
 constexpr uint64_t PAGE_SIZE = 4096;
 

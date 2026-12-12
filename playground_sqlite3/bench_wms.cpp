@@ -7,7 +7,7 @@
 #include <vector>
 #include <sqlite3.h>
 
-constexpr bool GRANULAR_TRX = true;
+constexpr bool GRANULAR_TRX = false;
 constexpr bool ENFORCE_COMMIT_DURABILITY = false;
 
 struct InputStock

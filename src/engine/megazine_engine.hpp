@@ -215,6 +215,8 @@ struct DbConfig
 	char const* postfix_for_wal_file = ".wal";
 	bool enforce_commit_durability = false;
 	uint64_t initial_wal_registry_capacity = 16;
+	uint64_t wal_checkpoint_threshold_commits = 64;
+	uint64_t wal_checkpoint_threshold_pages = 1024;
 	uint32_t threads_count = 1;
 };
 
@@ -730,6 +732,7 @@ struct WalCommitEntry
 	epoch_t epoch;
 	uint64_t file_offset;
 	uint64_t frame_size;
+	uint64_t diff_pages_count;
 };
 
 struct WalRegistry
@@ -796,18 +799,26 @@ struct WalRegistry
 		entries[(head + count) % capacity] = entry;
 		count++;
 	}
+
+	WalCommitEntry const& peek_at(uint64_t index) const
+	{
+		assert(index < count);
+		return entries[(head + index) % capacity];
+	}
 };
 
 struct DiffBuffer
 {
 	StableArena<uint8_t> arena;
 	Writer_PageMap map;
+	uint64_t modified_pages_count = 0;
 
 	static DiffBuffer create(uint64_t file_size, DbConfig const* config)
 	{
 		return {
 			.arena = StableArena<uint8_t>::create(config->page_size * config->initial_pages_capacity_writer),
 			.map = Writer_PageMap::create(file_size, config),
+			.modified_pages_count = 0,
 		};
 	}
 
@@ -926,6 +937,7 @@ struct TrxW
 	TrxW_Status status;
 	TrxR trx_r;
 	DiffBuffer diffs;
+	epoch_t pending_epoch;
 
 	static TrxW create(TrxR trx_r);
 
@@ -960,6 +972,8 @@ struct TrxW
 		auto diff_page = diffs.mut_pointer_of(page_index);
 		std::copy_n(real_page, page_size(), diff_page);
 		*diffs.map.flags[page_index].raw_mut() = PageFlag::modified;
+		diffs.map.modified_epochs[page_index] = pending_epoch;
+		diffs.modified_pages_count++;
 
 		return diff_page;
 	}
@@ -991,7 +1005,20 @@ struct TrxW
 		auto new_pages_count = new_file_size / page_size();
 
 		if (new_pages_count > previous_pages_count)
+		{
 			diffs.map.ensure_capacity(new_pages_count);
+		}
+		else if (new_pages_count < previous_pages_count)
+		{
+			for (uint64_t i = new_pages_count; i < previous_pages_count; i++)
+			{
+				if (diffs.map.flags[i].raw() == PageFlag::modified)
+				{
+					*diffs.map.flags[i].raw_mut() = PageFlag::not_loaded;
+					diffs.modified_pages_count--;
+				}
+			}
+		}
 
 		diffs.map.flags.count = new_pages_count;
 		diffs.map.refs.count = new_pages_count;
@@ -1001,7 +1028,8 @@ struct TrxW
 		{
 			diffs.alloc_and_map_page(i, db_config());
 			diffs.map.flags[i] = atomic_page_flag_t::create(PageFlag::modified);
-			diffs.map.modified_epochs[i] = 0;
+			diffs.map.modified_epochs[i] = pending_epoch;
+			diffs.modified_pages_count++;
 		}
 	}
 
@@ -1152,6 +1180,7 @@ struct Db
 	WalRegistry wal_registry = {};
 	Arena<uint8_t> wal_io_buffer = {};
 	epoch_t checkpointed_epoch = 0;
+	uint64_t wal_pending_pages = 0;
 
 	RootsPool roots_pool = {};
 	PotentiallyAtomic<Root*> root = PotentiallyAtomic<Root*>::create(nullptr);
@@ -1282,6 +1311,12 @@ struct Db
 		};
 	}
 
+	bool should_checkpoint_wal() const
+	{
+		return wal_registry.count >= config.wal_checkpoint_threshold_commits
+			|| wal_pending_pages >= config.wal_checkpoint_threshold_pages;
+	}
+
 	uint64_t file_size()
 	{
 		return root.acquire()->paged_buffer.count() * config.page_size;
@@ -1367,67 +1402,6 @@ struct Db
 		return true;
 	}
 
-	bool append_wal_commit(epoch_t commit_epoch, DiffBuffer const* diffs)
-	{
-		if (!ensure_wal_fd())
-			return false;
-
-		uint64_t diff_pages_count = 0;
-		for (uint64_t i = 0; i < diffs->map.flags.count; i++)
-			if (diffs->map.flags.buffer[i].raw() == PageFlag::modified)
-				diff_pages_count++;
-
-		uint64_t payload_size = diff_pages_count * (sizeof(uint64_t) + config.page_size);
-		uint64_t frame_size = sizeof(WalFrameHeader) + payload_size;
-
-		wal_io_buffer.count = 0;
-		auto frame_buf = wal_io_buffer.alloc_many(frame_size);
-
-		auto hdr = (WalFrameHeader*)frame_buf;
-		hdr->magic = WAL_FRAME_MAGIC;
-		hdr->epoch = commit_epoch;
-		hdr->total_pages_count = diffs->count();
-		hdr->diff_pages_count = diff_pages_count;
-
-		auto payload = frame_buf + sizeof(WalFrameHeader);
-		auto indices = (uint64_t*)payload;
-		auto contents = (uint8_t*)(&indices[diff_pages_count]);
-
-		uint64_t write_idx = 0;
-		for (uint64_t i = 0; i < diffs->map.flags.count; i++)
-		{
-			if (diffs->map.flags.buffer[i].raw() == PageFlag::modified)
-			{
-				indices[write_idx] = i;
-				std::copy_n(diffs->map.refs.buffer[i], config.page_size, &contents[write_idx * config.page_size]);
-				write_idx++;
-			}
-		}
-
-		hdr->checksum = compute_wal_frame_checksum(hdr, payload, payload_size);
-
-		uint64_t frame_offset = wal_write_offset;
-		if (!seek_file(wal_fd, frame_offset) || !write_exact(wal_fd, frame_buf, frame_size))
-		{
-			// Truncate away any partial frame on write failure
-			seek_file(wal_fd, wal_write_offset);
-			SetEndOfFile(wal_fd);
-			return false;
-		}
-
-		if (config.enforce_commit_durability)
-			FlushFileBuffers(wal_fd);
-
-		wal_write_offset += frame_size;
-		wal_registry.push_back({
-			.epoch = commit_epoch,
-			.file_offset = frame_offset,
-			.frame_size = frame_size,
-			});
-
-		return true;
-	}
-
 	bool apply_wal_frame_to_master(WalCommitEntry const& entry)
 	{
 		if (entry.frame_size < sizeof(WalFrameHeader))
@@ -1470,6 +1444,100 @@ struct Db
 		return true;
 	}
 
+	bool append_wal_commit(epoch_t commit_epoch, DiffBuffer const* diffs)
+	{
+		if (!ensure_wal_fd())
+			return false;
+
+		uint64_t diff_pages_count = diffs->modified_pages_count;
+		uint64_t payload_size = diff_pages_count * (sizeof(uint64_t) + config.page_size);
+		uint64_t frame_size = sizeof(WalFrameHeader) + payload_size;
+
+		wal_io_buffer.count = 0;
+		auto frame_buf = wal_io_buffer.alloc_many(frame_size);
+
+		auto hdr = (WalFrameHeader*)frame_buf;
+		hdr->magic = WAL_FRAME_MAGIC;
+		hdr->epoch = commit_epoch;
+		hdr->total_pages_count = diffs->count();
+		hdr->diff_pages_count = diff_pages_count;
+
+		auto payload = frame_buf + sizeof(WalFrameHeader);
+		auto indices = (uint64_t*)payload;
+		auto contents = (uint8_t*)(&indices[diff_pages_count]);
+
+		uint64_t write_idx = 0;
+		for (uint64_t i = 0; i < diffs->map.flags.count && write_idx < diff_pages_count; i++)
+		{
+			if (diffs->map.flags.buffer[i].raw() == PageFlag::modified)
+			{
+				indices[write_idx] = i;
+				std::copy_n(diffs->map.refs.buffer[i], config.page_size, &contents[write_idx * config.page_size]);
+				write_idx++;
+			}
+		}
+
+		hdr->checksum = compute_wal_frame_checksum(hdr, payload, payload_size);
+
+		uint64_t frame_offset = wal_write_offset;
+		if (!seek_file(wal_fd, frame_offset) || !write_exact(wal_fd, frame_buf, frame_size))
+		{
+			seek_file(wal_fd, wal_write_offset);
+			SetEndOfFile(wal_fd);
+			return false;
+		}
+
+		if (config.enforce_commit_durability)
+			FlushFileBuffers(wal_fd);
+
+		wal_write_offset += frame_size;
+		wal_pending_pages += diff_pages_count;
+		wal_registry.push_back({
+			.epoch = commit_epoch,
+			.file_offset = frame_offset,
+			.frame_size = frame_size,
+			.diff_pages_count = diff_pages_count,
+			});
+
+		return true;
+	}
+
+	bool apply_wal_frame_buffer(WalCommitEntry const& entry, uint8_t const* frame_buf)
+	{
+		if (entry.frame_size < sizeof(WalFrameHeader))
+			return false;
+
+		auto hdr = (WalFrameHeader const*)frame_buf;
+		if (hdr->magic != WAL_FRAME_MAGIC || hdr->epoch != entry.epoch)
+			return false;
+
+		uint64_t payload_size = entry.frame_size - sizeof(WalFrameHeader);
+		uint64_t expected_payload = hdr->diff_pages_count * (sizeof(uint64_t) + config.page_size);
+		if (payload_size != expected_payload)
+			return false;
+
+		auto payload = frame_buf + sizeof(WalFrameHeader);
+		if (compute_wal_frame_checksum(hdr, payload, payload_size) != hdr->checksum)
+			return false;
+
+		if (!resize_file(fd, hdr->total_pages_count, &config))
+			return false;
+
+		auto indices = (uint64_t const*)payload;
+		auto contents = (uint8_t const*)(&indices[hdr->diff_pages_count]);
+
+		for (uint64_t i = 0; i < hdr->diff_pages_count; i++)
+		{
+			if (indices[i] < hdr->total_pages_count)
+			{
+				if (!write_page_to_file(fd, indices[i], &contents[i * config.page_size], &config))
+					return false;
+			}
+		}
+
+		return true;
+	}
+
 	void checkpoint_wal(bool force_all = false)
 	{
 		if (wal_registry.is_empty())
@@ -1477,15 +1545,41 @@ struct Db
 
 		epoch_t limit = force_all ? EPOCH_NONE : min_active_epoch();
 
-		while (!wal_registry.is_empty())
+		uint64_t batch_count = 0;
+		uint64_t batch_bytes = 0;
+		uint64_t batch_start_offset = wal_registry.peek_front().file_offset;
+
+		for (uint64_t i = 0; i < wal_registry.count; i++)
 		{
-			auto entry = wal_registry.peek_front();
+			auto const& entry = wal_registry.peek_at(i);
 			if (entry.epoch > limit)
 				break;
 
-			if (!apply_wal_frame_to_master(entry))
+			batch_count++;
+			batch_bytes += entry.frame_size;
+		}
+
+		if (batch_count == 0)
+			return;
+
+		// Single contiguous read for all frames in the batch
+		wal_io_buffer.count = 0;
+		auto batch_buf = wal_io_buffer.alloc_many(batch_bytes);
+
+		if (!seek_file(wal_fd, batch_start_offset) || !read_exact(wal_fd, batch_buf, batch_bytes))
+			return;
+
+		uint64_t cursor = 0;
+		for (uint64_t i = 0; i < batch_count; i++)
+		{
+			auto entry = wal_registry.peek_front();
+			auto frame_buf = batch_buf + cursor;
+			cursor += entry.frame_size;
+
+			if (!apply_wal_frame_buffer(entry, frame_buf))
 				break;
 
+			wal_pending_pages -= entry.diff_pages_count;
 			wal_registry.pop_front();
 			checkpointed_epoch = entry.epoch;
 		}
@@ -1563,6 +1657,7 @@ TrxW TrxW::create(TrxR trx_r)
 		.status = TrxW_Status::Open,
 		.trx_r = trx_r,
 		.diffs = DiffBuffer::create(trx_r.db_ref->file_size(), trx_r.db_config()),
+		.pending_epoch = trx_r.db_ref->epoch.load_relaxed(),
 	};
 }
 
@@ -1580,20 +1675,13 @@ void TrxW::close()
 
 	auto db = trx_r.db_ref;
 
-	// Flush any WAL commits <= min_active_epoch first so base_map pages already on disk
-	// don't need to be copied into new_root.
-	db->checkpoint_wal();
+	if (db->should_checkpoint_wal())
+		db->checkpoint_wal();
 
 	auto new_root = db->roots_pool.alloc_root(&db->thread_map);
 	auto base_map = &trx_r.root->paged_buffer.map;
 	auto new_epoch = db->epoch.increment();
-
-	// Stamp new_epoch and write ONLY this transaction's diffs to the WAL
-	for (uint64_t i = 0; i < diffs.map.flags.count; i++)
-	{
-		if (diffs.map.flags[i].raw() == PageFlag::modified)
-			diffs.map.modified_epochs[i] = new_epoch;
-	}
+	assert(new_epoch == pending_epoch);
 
 	if (!db->append_wal_commit(new_epoch, &diffs))
 	{
@@ -1625,13 +1713,16 @@ void TrxW::close()
 		diffs.map.modified_epochs[i] = base_map->modified_epochs[i];
 	}
 
-	// Publish new_root and unpin base_root BEFORE post-commit checkpoint
+	// Publish new_root and unpin base_root BEFORE post-commit threshold checkpoint
 	*new_root = Root::consume(new_epoch, diffs);
 	db->root.swap_seq_cst(new_root);
 	trx_r.close();
 
-	db->checkpoint_wal();
-	if (db->checkpointed_epoch > 0)
-		new_root->paged_buffer.mark_flushed_pages_loaded(db->checkpointed_epoch);
+	if (db->should_checkpoint_wal())
+	{
+		epoch_t prev_checkpointed = db->checkpointed_epoch;
+		db->checkpoint_wal();
+		if (db->checkpointed_epoch > prev_checkpointed)
+			new_root->paged_buffer.mark_flushed_pages_loaded(db->checkpointed_epoch);
+	}
 }
-

@@ -2,6 +2,7 @@
 *.last_commit
 *.db-wal
 *.db-shn
+*.db-shm
 *.db-journal
 *.db-lck
 *.out
