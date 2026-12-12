@@ -1,4 +1,5 @@
 *.db
+*.db.wal
 *.last_commit
 *.db-wal
 *.db-shn
