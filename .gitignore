@@ -12,3 +12,4 @@
 .vs/
 /src/engine/megazine
 /src/engine/x64
+*.bin
