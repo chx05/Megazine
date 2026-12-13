@@ -253,7 +253,7 @@ int main()
         //auto last_page_index = trx.push_page();
         //auto last_page_mut = (uint64_t*)trx.get_mut_page(last_page_index);
 
-        //last_page_mut[0] = 1010;
+        //last_page_mut[0] = 1014;
 
         ////auto first_page = (uint64_t const*)trx.get_page(0);
         //auto last_page = (uint64_t const*)trx.get_page(last_page_index);

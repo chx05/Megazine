@@ -453,6 +453,11 @@ struct Arena
 
 	T& operator[](uint64_t index) { return buffer[index]; }
 	const T& operator[](uint64_t index) const { return buffer[index]; }
+
+	void push(T value)
+	{
+		*alloc_many(1) = value;
+	}
 };
 
 
@@ -581,6 +586,7 @@ struct Writer_PageMap
 	Arena<page_ref_t> refs;
 	Arena<atomic_page_flag_t> flags;
 	Arena<epoch_t> modified_epochs;
+	uint64_t high_water_count;
 
 	static Writer_PageMap create(uint64_t file_size, DbConfig const* config)
 	{
@@ -605,6 +611,7 @@ struct Writer_PageMap
 			.refs = refs,
 			.flags = flags,
 			.modified_epochs = modified_epochs,
+			.high_water_count = initial_capacity,
 		};
 	}
 
@@ -613,17 +620,25 @@ struct Writer_PageMap
 		refs.drop();
 		flags.drop();
 		modified_epochs.drop();
+		high_water_count = 0;
 	}
 
 	void ensure_capacity(uint64_t expected_capacity)
 	{
-		auto current_pages_count = flags.count;
-		assert(expected_capacity >= current_pages_count);
-		auto incoming_count = expected_capacity - current_pages_count;
+		if (expected_capacity <= high_water_count)
+			return;
 
+		refs.count = high_water_count;
+		flags.count = high_water_count;
+		modified_epochs.count = high_water_count;
+
+		auto incoming_count = expected_capacity - high_water_count;
 		refs.enlarge_if_needed(incoming_count);
 		flags.enlarge_if_needed(incoming_count);
 		modified_epochs.enlarge_if_needed(incoming_count);
+
+		std::fill_n(&modified_epochs.buffer[high_water_count], incoming_count, (epoch_t)0);
+		high_water_count = expected_capacity;
 	}
 };
 
@@ -633,6 +648,7 @@ struct Reader_PageMap
 	page_ref_t* refs = nullptr;
 	atomic_page_flag_t* flags = nullptr;
 	epoch_t* modified_epochs = nullptr;
+	Arena<page_index_t> dirty_indices = {};
 
 	static Reader_PageMap create(uint64_t file_size, DbConfig const* config)
 	{
@@ -649,16 +665,18 @@ struct Reader_PageMap
 			.refs = refs,
 			.flags = flags,
 			.modified_epochs = modified_epochs,
+			.dirty_indices = {},
 		};
 	}
 
-	static Reader_PageMap consume(Writer_PageMap writer_page_map)
+	static Reader_PageMap consume(Writer_PageMap writer_page_map, Arena<page_index_t> dirty_indices)
 	{
 		return {
 			.count = writer_page_map.refs.count,
 			.refs = writer_page_map.refs.buffer,
 			.flags = writer_page_map.flags.buffer,
 			.modified_epochs = writer_page_map.modified_epochs.buffer,
+			.dirty_indices = dirty_indices,
 		};
 	}
 
@@ -670,6 +688,7 @@ struct Reader_PageMap
 		delete[] refs;
 		delete[] flags;
 		delete[] modified_epochs;
+		dirty_indices.drop();
 		refs = nullptr;
 		flags = nullptr;
 		modified_epochs = nullptr;
@@ -719,11 +738,101 @@ struct PagedBuffer
 
 	void mark_flushed_pages_loaded(epoch_t checkpointed_epoch)
 	{
-		for (uint64_t i = 0; i < map.count; i++)
+		uint64_t write_pos = 0;
+		for (uint64_t k = 0; k < map.dirty_indices.count; k++)
 		{
-			if (map.flags[i].acquire() == PageFlag::modified && map.modified_epochs[i] <= checkpointed_epoch)
-				map.flags[i].release(PageFlag::loaded);
+			page_index_t i = map.dirty_indices[k];
+			if (map.flags[i].acquire() == PageFlag::modified)
+			{
+				if (map.modified_epochs[i] <= checkpointed_epoch)
+					map.flags[i].release(PageFlag::loaded);
+				else
+					map.dirty_indices[write_pos++] = i;
+			}
 		}
+		map.dirty_indices.count = write_pos;
+	}
+};
+
+struct DirtyArenaEntry
+{
+	epoch_t created_epoch;
+	epoch_t last_ref_epoch;
+	StableArena<uint8_t> arena;
+};
+
+struct DirtyArenaRegistry
+{
+	DirtyArenaEntry* entries = nullptr;
+	uint64_t head = 0;
+	uint64_t count = 0;
+	uint64_t capacity = 0;
+
+	static DirtyArenaRegistry create(uint64_t initial_capacity)
+	{
+		return {
+			.entries = new DirtyArenaEntry[initial_capacity],
+			.head = 0,
+			.count = 0,
+			.capacity = initial_capacity,
+		};
+	}
+
+	void drop()
+	{
+		if (entries == nullptr)
+			return;
+
+		for (uint64_t i = 0; i < count; i++)
+			entries[(head + i) % capacity].arena.drop();
+
+		delete[] entries;
+		entries = nullptr;
+		head = 0;
+		count = 0;
+		capacity = 0;
+	}
+
+	bool is_empty() const
+	{
+		return count == 0;
+	}
+
+	DirtyArenaEntry& peek_front_mut()
+	{
+		return entries[head];
+	}
+
+	DirtyArenaEntry& peek_at_mut(uint64_t index)
+	{
+		assert(index < count);
+		return entries[(head + index) % capacity];
+	}
+
+	void pop_front()
+	{
+		assert(count > 0);
+		head = (head + 1) % capacity;
+		count--;
+	}
+
+	void push_back(DirtyArenaEntry entry)
+	{
+		if (count == capacity)
+		{
+			uint64_t new_capacity = std::max<uint64_t>(capacity * 2, 16);
+			auto new_entries = new DirtyArenaEntry[new_capacity];
+			for (uint64_t i = 0; i < count; i++)
+				new_entries[i] = entries[(head + i) % capacity];
+
+			delete[] entries;
+			entries = new_entries;
+			head = 0;
+			capacity = new_capacity;
+		}
+
+		entries[(head + count) % capacity] = entry;
+		count++;
 	}
 };
 
@@ -811,6 +920,7 @@ struct DiffBuffer
 {
 	StableArena<uint8_t> arena;
 	Writer_PageMap map;
+	Arena<page_index_t> dirty_indices;
 	uint64_t modified_pages_count = 0;
 
 	static DiffBuffer create(uint64_t file_size, DbConfig const* config)
@@ -818,6 +928,7 @@ struct DiffBuffer
 		return {
 			.arena = StableArena<uint8_t>::create(config->page_size * config->initial_pages_capacity_writer),
 			.map = Writer_PageMap::create(file_size, config),
+			.dirty_indices = Arena<page_index_t>::create(config->initial_pages_capacity_writer),
 			.modified_pages_count = 0,
 		};
 	}
@@ -826,6 +937,8 @@ struct DiffBuffer
 	{
 		arena.drop();
 		map.drop();
+		dirty_indices.drop();
+		modified_pages_count = 0;
 	}
 
 	uint64_t count() const
@@ -862,12 +975,13 @@ struct Root
 		};
 	}
 
-	static Root consume(epoch_t epoch_stamp, DiffBuffer diffs)
+	static Root consume(epoch_t epoch_stamp, DiffBuffer diffs, DbConfig const* config)
 	{
 		return {
 			.paged_buffer = {
-				.arena = diffs.arena,
-				.map = Reader_PageMap::consume(diffs.map)
+				// Root's own arena now holds only clean reader-loaded pages; dirty pages live in Db::dirty_arenas
+				.arena = StableArena<uint8_t>::create(config->page_size * config->initial_pages_capacity_reader),
+				.map = Reader_PageMap::consume(diffs.map, diffs.dirty_indices)
 			},
 			.epoch_stamp = epoch_stamp
 		};
@@ -960,24 +1074,6 @@ struct TrxW
 		return trx_r.get_page(page_index);
 	}
 
-	uint8_t* get_mut_page(page_index_t page_index)
-	{
-		auto flag = diffs.map.flags[page_index].raw();
-		if (flag == PageFlag::modified)
-			return diffs.map.refs[page_index];
-
-		auto real_page = trx_r.get_page(page_index);
-
-		diffs.alloc_and_map_page(page_index, db_config());
-		auto diff_page = diffs.mut_pointer_of(page_index);
-		std::copy_n(real_page, page_size(), diff_page);
-		*diffs.map.flags[page_index].raw_mut() = PageFlag::modified;
-		diffs.map.modified_epochs[page_index] = pending_epoch;
-		diffs.modified_pages_count++;
-
-		return diff_page;
-	}
-
 	uint64_t page_size() const
 	{
 		return db_config()->page_size;
@@ -995,6 +1091,26 @@ struct TrxW
 	{
 		assert(pages_count() > 0);
 		modify_file_size(file_size() - page_size());
+	}
+
+	uint8_t* get_mut_page(page_index_t page_index)
+	{
+		auto flag = diffs.map.flags[page_index].raw();
+		if (flag == PageFlag::modified)
+			return diffs.map.refs[page_index];
+
+		auto real_page = trx_r.get_page(page_index);
+
+		diffs.alloc_and_map_page(page_index, db_config());
+		auto diff_page = diffs.mut_pointer_of(page_index);
+		std::copy_n(real_page, page_size(), diff_page);
+		*diffs.map.flags[page_index].raw_mut() = PageFlag::modified;
+		if (diffs.map.modified_epochs[page_index] != pending_epoch)
+			diffs.dirty_indices.push(page_index);
+		diffs.map.modified_epochs[page_index] = pending_epoch;
+		diffs.modified_pages_count++;
+
+		return diff_page;
 	}
 
 	void modify_file_size(uint64_t new_file_size)
@@ -1028,6 +1144,8 @@ struct TrxW
 		{
 			diffs.alloc_and_map_page(i, db_config());
 			diffs.map.flags[i] = atomic_page_flag_t::create(PageFlag::modified);
+			if (diffs.map.modified_epochs[i] != pending_epoch)
+				diffs.dirty_indices.push(i);
 			diffs.map.modified_epochs[i] = pending_epoch;
 			diffs.modified_pages_count++;
 		}
@@ -1118,9 +1236,10 @@ struct RootsPool
 		pool.drop();
 	}
 
-	Root* alloc_root(ThreadMap const* thread_map_ref)
+	Root* alloc_root(ThreadMap const* thread_map_ref, epoch_t* out_min_live_epoch = nullptr)
 	{
 		Root* reusable_root = nullptr;
+		epoch_t min_live_epoch = EPOCH_NONE;
 
 		auto node = pool.last_node.raw();
 		while (node != nullptr)
@@ -1129,7 +1248,6 @@ struct RootsPool
 			{
 				auto root_ref = &node->buffer[i];
 
-				// Already dropped in an earlier cleanup pass; safe to reuse without rescanning thread_map
 				if (root_ref->paged_buffer.map.refs == nullptr)
 				{
 					if (reusable_root == nullptr)
@@ -1140,7 +1258,6 @@ struct RootsPool
 				bool root_ref_is_still_in_use = false;
 				for (uint64_t j = 0; j < thread_map_ref->count; j++)
 				{
-					// this is thread safe only as long as there is one write transaction only
 					if (thread_map_ref->buffer[j].aligned_value.root_in_use.load_seq_cst() == root_ref)
 					{
 						root_ref_is_still_in_use = true;
@@ -1150,15 +1267,21 @@ struct RootsPool
 
 				if (!root_ref_is_still_in_use)
 				{
-					// TODO: optionally also reclaim dead roots without needing a write transaction
 					root_ref->drop();
 					if (reusable_root == nullptr)
 						reusable_root = root_ref;
+				}
+				else if (root_ref->epoch_stamp < min_live_epoch)
+				{
+					min_live_epoch = root_ref->epoch_stamp;
 				}
 			}
 
 			node = node->previous_node;
 		}
+
+		if (out_min_live_epoch != nullptr)
+			*out_min_live_epoch = min_live_epoch;
 
 		if (reusable_root != nullptr)
 			return reusable_root;
@@ -1187,6 +1310,7 @@ struct Db
 	PotentiallyAtomic<epoch_t> epoch = PotentiallyAtomic<epoch_t>::create(0);
 
 	ThreadMap thread_map = {};
+	DirtyArenaRegistry dirty_arenas = {};
 
 	static Db open(char const* filename, DbConfig config)
 	{
@@ -1308,7 +1432,33 @@ struct Db
 			.root = PotentiallyAtomic<Root*>::create(first_root),
 			.epoch = starting_epoch,
 			.thread_map = thread_map,
+			.dirty_arenas = DirtyArenaRegistry::create(config.initial_wal_registry_capacity),
 		};
+	}
+
+	void reclaim_dirty_arenas(epoch_t min_live_root_epoch)
+	{
+		while (!dirty_arenas.is_empty())
+		{
+			auto& front = dirty_arenas.peek_front_mut();
+			if (front.created_epoch > checkpointed_epoch || front.last_ref_epoch >= min_live_root_epoch)
+				break;
+
+			front.arena.drop();
+			dirty_arenas.pop_front();
+		}
+	}
+
+	void bump_uncheckpointed_dirty_arenas(epoch_t new_epoch)
+	{
+		for (uint64_t i = dirty_arenas.count; i > 0; i--)
+		{
+			auto& entry = dirty_arenas.peek_at_mut(i - 1);
+			if (entry.created_epoch <= checkpointed_epoch)
+				break;
+
+			entry.last_ref_epoch = new_epoch;
+		}
 	}
 
 	bool should_checkpoint_wal() const
@@ -1336,6 +1486,7 @@ struct Db
 
 		root.store_relaxed(nullptr);
 		roots_pool.drop();
+		dirty_arenas.drop();
 		thread_map.drop();
 		wal_registry.drop();
 		wal_io_buffer.drop();
@@ -1466,15 +1617,20 @@ struct Db
 		auto indices = (uint64_t*)payload;
 		auto contents = (uint8_t*)(&indices[diff_pages_count]);
 
-		uint64_t write_idx = 0;
-		for (uint64_t i = 0; i < diffs->map.flags.count && write_idx < diff_pages_count; i++)
+		if (diff_pages_count > 0)
 		{
-			if (diffs->map.flags.buffer[i].raw() == PageFlag::modified)
+			uint64_t write_idx = 0;
+			for (uint64_t k = 0; k < diffs->dirty_indices.count && write_idx < diff_pages_count; k++)
 			{
-				indices[write_idx] = i;
-				std::copy_n(diffs->map.refs.buffer[i], config.page_size, &contents[write_idx * config.page_size]);
-				write_idx++;
+				page_index_t i = diffs->dirty_indices[k];
+				if (i < diffs->count() && diffs->map.flags.buffer[i].raw() == PageFlag::modified)
+				{
+					indices[write_idx] = i;
+					std::copy_n(diffs->map.refs.buffer[i], config.page_size, &contents[write_idx * config.page_size]);
+					write_idx++;
+				}
 			}
+			assert(write_idx == diff_pages_count);
 		}
 
 		hdr->checksum = compute_wal_frame_checksum(hdr, payload, payload_size);
@@ -1678,7 +1834,10 @@ void TrxW::close()
 	if (db->should_checkpoint_wal())
 		db->checkpoint_wal();
 
-	auto new_root = db->roots_pool.alloc_root(&db->thread_map);
+	epoch_t min_live_epoch = EPOCH_NONE;
+	auto new_root = db->roots_pool.alloc_root(&db->thread_map, &min_live_epoch);
+	db->reclaim_dirty_arenas(min_live_epoch);
+
 	auto base_map = &trx_r.root->paged_buffer.map;
 	auto new_epoch = db->epoch.increment();
 	assert(new_epoch == pending_epoch);
@@ -1691,9 +1850,26 @@ void TrxW::close()
 		return;
 	}
 
-	// Merge uncheckpointed pages from base_map (preserve their original modified_epoch)
-	for (uint64_t i = 0; i < diffs.map.flags.count; i++)
+	// Compact dirty_indices only if pop_page()/shrink discarded dirty pages
+	if (diffs.dirty_indices.count != diffs.modified_pages_count)
 	{
+		uint64_t write_pos = 0;
+		for (uint64_t k = 0; k < diffs.dirty_indices.count; k++)
+		{
+			page_index_t idx = diffs.dirty_indices[k];
+			if (idx < diffs.count() && diffs.map.flags[idx].raw() == PageFlag::modified)
+				diffs.dirty_indices[write_pos++] = idx;
+		}
+		diffs.dirty_indices.count = write_pos;
+	}
+
+	// Merge uncheckpointed pages from base_map via pointer copy only (no memcpy)
+	for (uint64_t k = 0; k < base_map->dirty_indices.count; k++)
+	{
+		page_index_t i = base_map->dirty_indices[k];
+		if (i >= diffs.map.flags.count)
+			continue;
+
 		if (diffs.map.flags[i].raw() == PageFlag::modified)
 			continue;
 
@@ -1706,15 +1882,28 @@ void TrxW::close()
 			continue;
 		}
 
-		auto base_page = base_map->refs[i];
-		diffs.alloc_and_map_page(i, &db->config);
-		std::copy_n(base_page, page_size(), diffs.mut_pointer_of(i));
+		diffs.map.refs[i] = base_map->refs[i];
 		*diffs.map.flags[i].raw_mut() = PageFlag::modified;
 		diffs.map.modified_epochs[i] = base_map->modified_epochs[i];
+		diffs.dirty_indices.push(i);
 	}
 
-	// Publish new_root and unpin base_root BEFORE post-commit threshold checkpoint
-	*new_root = Root::consume(new_epoch, diffs);
+	// Keep referenced DirtyArenas alive until roots referencing them are reclaimed
+	db->bump_uncheckpointed_dirty_arenas(new_epoch);
+	if (diffs.modified_pages_count > 0)
+	{
+		db->dirty_arenas.push_back({
+			.created_epoch = new_epoch,
+			.last_ref_epoch = new_epoch,
+			.arena = diffs.arena,
+			});
+	}
+	else
+	{
+		diffs.arena.drop();
+	}
+
+	*new_root = Root::consume(new_epoch, diffs, &db->config);
 	db->root.swap_seq_cst(new_root);
 	trx_r.close();
 
