@@ -218,7 +218,6 @@ int main()
 
     {
         //auto trx = db.trx_w(0);
-        //DEFER_close(trx);
 
         //auto first_page_mut = (uint64_t*)trx.get_mut_page(0);
         //first_page_mut[0] = 123;
@@ -227,6 +226,7 @@ int main()
         //std::cout << first_page[0] << " " << first_page[1] << '\n';
 
         ////trx.abort();
+        //trx.close();
     }
 
     {
@@ -243,6 +243,19 @@ int main()
 
         std::cout << "(Before) TrxW Pages Count: " << trx.pages_count() << '\n';
         trx.pop_page();*/
+    }
+
+    // performance profiling
+    {
+        for (uint64_t i = 0; i < 5000; i++)
+        {
+            auto trx = db.trx_w(0);
+
+            auto new_page_idx = trx.push_page();
+            *((uint64_t*)trx.get_mut_page(new_page_idx)) = i;
+
+            trx.close();
+        }
     }
 
     {
