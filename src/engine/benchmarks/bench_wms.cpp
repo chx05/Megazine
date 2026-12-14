@@ -267,9 +267,9 @@ int main()
 	auto stocks = load_binary_vec<InputStock>("stocks.bin");
 	auto orders = load_binary_vec<InputOrder>("orders.bin");
 
-	char const* db_path = "bench2_megazine.db";
+	char const* db_path = "bench_wms.db";
 	DeleteFileA(db_path);
-	DeleteFileA("bench2_megazine.db.wal");
+	DeleteFileA("bench_wms.db.wal");
 
 	auto db = Db::open(db_path, {
 		.page_size = PAGE_SIZE,

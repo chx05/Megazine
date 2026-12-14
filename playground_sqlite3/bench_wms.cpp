@@ -71,10 +71,10 @@ int main()
 	auto stocks = load_binary_vec<InputStock>("stocks.bin");
 	auto orders = load_binary_vec<InputOrder>("orders.bin");
 
-	char const* db_path = "bench2_sqlite.db";
+	char const* db_path = "bench_wms.db";
 	std::remove(db_path);
-	std::remove("bench2_sqlite.db-wal");
-	std::remove("bench2_sqlite.db-shm");
+	std::remove("bench_wms.db-wal");
+	std::remove("bench_wms.db-shm");
 
 	sqlite3* db = nullptr;
 	if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) != SQLITE_OK)

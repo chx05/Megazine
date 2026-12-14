@@ -247,7 +247,7 @@ int main()
 
     // performance profiling
     {
-        for (uint64_t i = 0; i < 5000; i++)
+        /*for (uint64_t i = 0; i < 5000; i++)
         {
             auto trx = db.trx_w(0);
 
@@ -255,7 +255,7 @@ int main()
             *((uint64_t*)trx.get_mut_page(new_page_idx)) = i;
 
             trx.close();
-        }
+        }*/
     }
 
     {

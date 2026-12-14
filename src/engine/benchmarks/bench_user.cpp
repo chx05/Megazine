@@ -38,6 +38,7 @@ struct Cfg
     double skew = 7.21;
     bool sync = false;
     bool int_key = false;
+    bool use_mmap = false;
 };
 
 // ---------------- Deterministic data & PRNG ----------------
@@ -613,6 +614,7 @@ Cfg parse_args(int argc, char** argv)
         else if (a == "--skew") c.skew = std::stod(need(i));
         else if (a == "--sync") c.sync = std::stoul(need(i)) != 0;
         else if (a == "--int-key") c.int_key = std::stoul(need(i)) != 0;
+        else if (a == "--mmap") c.use_mmap = std::stoul(need(i)) != 0;
         else if (a == "--db") c.db_path = need(i);
         else
         {
@@ -627,6 +629,7 @@ Cfg parse_args(int argc, char** argv)
                       << "  --skew <theta>    7.21=80/20, 1.0=uniform (default 7.21)\n"
                       << "  --sync <0|1>      SQLite synchronous OFF/NORMAL (default 0)\n"
                       << "  --int-key <0|1>   SQLite INTEGER PK vs TEXT WITHOUT ROWID (default 0)\n"
+                      << "  --mmap <0|1>      MEGAZINE use mmap (default 0)\n"
                       << "  --db <path>       database file path\n";
             std::exit(a == "--help" ? 0 : 1);
         }
@@ -661,7 +664,9 @@ void entry_point(int argc, char** argv)
             .initial_pages_capacity_writer = 512*10,
             .initial_roots_pool_capacity = 100,
 
+            //.use_mmap = cfg.use_mmap,
             .enforce_commit_durability = cfg.sync,
+            .max_pending_wal_jobs = 1024,
             .threads_count = 1 + cfg.threads
         });
     }
