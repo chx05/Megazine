@@ -666,7 +666,7 @@ void entry_point(int argc, char** argv)
 
             //.use_mmap = cfg.use_mmap,
             .enforce_commit_durability = cfg.sync,
-            .max_pending_wal_jobs = 1024,
+            //.max_pending_wal_jobs = 1024,
             .threads_count = 1 + cfg.threads
         });
     }

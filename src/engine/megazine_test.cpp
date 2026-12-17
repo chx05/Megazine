@@ -131,7 +131,7 @@ void dump_db(thread_id_t thread_id)
 
 int main()
 {
-    db = Db::open("test.db", { .page_size = PAGE_SIZE, .threads_count = 50 });
+    db = Db::open("test.db", { .page_size = PAGE_SIZE, .threads_count = 50 }).value();
     DEFER_close(db);
 
     {

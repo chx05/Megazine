@@ -37,7 +37,7 @@ constexpr bool KEY_AS_INTEGER = true;
 constexpr bool LOOKUP_TRX_PER_LOOKUP = true;
 
 // true = synchronous=OFF, for parity with a megazine that does not fsync on close
-constexpr bool UNSYNCED = false;
+constexpr bool UNSYNCED = true;
 
 static_assert(NUM_USERS >= 2);
 

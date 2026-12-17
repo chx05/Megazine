@@ -10,10 +10,14 @@
 #include <atomic>
 #include <algorithm>
 #include <cassert>
+#include <cstdio>
+#include <cstring>
 #include <memory>
+#include <optional>
 #include <thread>
 #include <mutex>
 #include <condition_variable>
+#include <type_traits>
 
 // TODO
 // add asserts and report helpers in debug builds
@@ -130,7 +134,7 @@ struct __DeferredCloser
 {
     T& value;
     __DeferredCloser(T& value) : value(value) {}
-    ~__DeferredCloser() { value.close(); }
+    ~__DeferredCloser() { (void)value.close(); }
 };
 
 #define CONCAT_IMPL(a, b) a##b
@@ -159,22 +163,60 @@ constexpr epoch_t EPOCH_NONE = (epoch_t)-1;
 
 struct DbConfig
 {
-    // all of these can be changed on the fly even during the program is running
-    // but be very cautious about what you change
-    uint64_t page_size = 4096;
-    uint64_t initial_pages_capacity_reader = 10;
-    uint64_t initial_pages_capacity_writer = 10;
-    uint64_t initial_roots_pool_capacity = 5;
-
     // none of these can be changed after initialization, new values will be ignored
+    uint64_t page_size = 4096;
     char const* postfix_for_wal_file = ".wal";
     bool enforce_commit_durability = false;
     uint64_t initial_wal_registry_capacity = 16;
     uint64_t wal_checkpoint_threshold_commits = 64;
     uint64_t wal_checkpoint_threshold_pages = 1024;
-    uint64_t max_pending_wal_jobs = 0; // 0 = unbounded
+    uint64_t max_pending_wal_jobs = 1024; // 0 = unbounded
     uint32_t threads_count = 1;
+
+    // all of these can be changed on the fly even during the program is running
+    // but be very cautious about what you change
+    uint64_t initial_pages_capacity_reader = 10;
+    uint64_t initial_pages_capacity_writer = 10;
+    uint64_t initial_roots_pool_capacity = 5;
 };
+
+inline uint64_t get_qpc_frequency()
+{
+    static uint64_t freq = []() {
+        LARGE_INTEGER li;
+        QueryPerformanceFrequency(&li);
+        return (uint64_t)li.QuadPart;
+        }();
+    return freq;
+}
+
+inline uint64_t now_qpc_ticks()
+{
+    LARGE_INTEGER li;
+    QueryPerformanceCounter(&li);
+    return (uint64_t)li.QuadPart;
+}
+
+inline uint64_t qpc_ticks_to_ns(uint64_t ticks)
+{
+    uint64_t freq = get_qpc_frequency();
+    if (freq == 0)
+        return 0;
+
+    uint64_t whole = (ticks / freq) * 1000000000ULL;
+    uint64_t rem = ((ticks % freq) * 1000000000ULL) / freq;
+    return whole + rem;
+}
+
+inline uint64_t now_unix_ns()
+{
+    FILETIME ft;
+    GetSystemTimePreciseAsFileTime(&ft);
+    ULARGE_INTEGER uli;
+    uli.LowPart = ft.dwLowDateTime;
+    uli.HighPart = ft.dwHighDateTime;
+    return (uli.QuadPart - 116444736000000000ULL) * 100ULL;
+}
 
 bool seek_file(file_descriptor_t fd, uint64_t offset)
 {
@@ -266,7 +308,7 @@ constexpr uint64_t WAL_FRAME_MAGIC = 0x4D45474157414C31ULL;
 
 inline uint64_t compute_wal_frame_checksum(WalFrameHeader const* hdr, void const* payload, uint64_t payload_size)
 {
-    uint64_t header_bytes = sizeof(WalFrameHeader) - sizeof(uint64_t);
+    uint64_t header_bytes = offsetof(WalFrameHeader, checksum);
     uint32_t crc = crc32_update(0, hdr, header_bytes);
     crc = crc32_update(crc, payload, payload_size);
 
@@ -304,36 +346,73 @@ inline HANDLE get_thread_local_io_event()
 // Keep FILE_FLAG_OVERLAPPED on fd so concurrent TrxR reads don't serialize on the OS handle lock.
 // A thread_local manual-reset event avoids CreateEvent/CloseHandle per page while remaining safe
 // across concurrent I/O and completing in 1 syscall when buffered I/O finishes synchronously.
-bool overlapped_page_io(file_descriptor_t fd, page_index_t page_index, void* buffer, DbConfig const* config, bool is_write)
+[[nodiscard]] bool overlapped_pages_io(file_descriptor_t fd, page_index_t start_page_index, uint64_t pages_count, void* buffer, DbConfig const* config, bool is_write)
 {
-    auto file_offset = page_index * config->page_size;
+    if (pages_count == 0)
+        return true;
 
-    OVERLAPPED ov = { 0 };
-    ov.Offset = (DWORD)(file_offset);
-    ov.OffsetHigh = (DWORD)(file_offset >> 32);
-    ov.hEvent = get_thread_local_io_event();
-    if (ov.hEvent == NULL)
+    HANDLE io_event = get_thread_local_io_event();
+    if (io_event == NULL)
         return false;
 
-    DWORD bytes = 0;
-    BOOL ok = is_write
-        ? WriteFile(fd, buffer, (DWORD)config->page_size, &bytes, &ov)
-        : ReadFile(fd, buffer, (DWORD)config->page_size, &bytes, &ov);
+    uint64_t ps = config->page_size;
+    uint64_t max_bytes_per_call = ((uint64_t)MAXDWORD / ps) * ps;
+    if (max_bytes_per_call == 0)
+        return false;
 
-    if (!ok && GetLastError() == ERROR_IO_PENDING)
-        ok = GetOverlappedResult(fd, &ov, &bytes, TRUE);
+    uint64_t remaining_bytes = pages_count * ps;
+    uint64_t file_offset = start_page_index * ps;
+    auto ptr = static_cast<uint8_t*>(buffer);
 
-    return ok && (bytes == config->page_size);
+    while (remaining_bytes > 0)
+    {
+        DWORD to_xfer = (DWORD)std::min(remaining_bytes, max_bytes_per_call);
+
+        if (!ResetEvent(io_event))
+            return false;
+
+        OVERLAPPED ov = { 0 };
+        ov.Offset = (DWORD)(file_offset);
+        ov.OffsetHigh = (DWORD)(file_offset >> 32);
+        ov.hEvent = io_event;
+
+        DWORD bytes = 0;
+        BOOL ok = is_write
+            ? WriteFile(fd, ptr, to_xfer, &bytes, &ov)
+            : ReadFile(fd, ptr, to_xfer, &bytes, &ov);
+
+        if (!ok && GetLastError() == ERROR_IO_PENDING)
+            ok = GetOverlappedResult(fd, &ov, &bytes, TRUE);
+
+        if (!ok || bytes != to_xfer)
+            return false;
+
+        ptr += bytes;
+        file_offset += bytes;
+        remaining_bytes -= bytes;
+    }
+
+    return true;
 }
 
-bool read_page_from_file(file_descriptor_t fd, page_index_t page_index, void* dest_buffer, DbConfig const* config)
+[[nodiscard]] bool read_pages_from_file(file_descriptor_t fd, page_index_t start_page_index, uint64_t pages_count, void* dest_buffer, DbConfig const* config)
 {
-    return overlapped_page_io(fd, page_index, dest_buffer, config, false);
+    return overlapped_pages_io(fd, start_page_index, pages_count, dest_buffer, config, false);
 }
 
-bool write_page_to_file(file_descriptor_t fd, page_index_t page_index, void const* source_buffer, DbConfig const* config)
+[[nodiscard]] bool write_pages_to_file(file_descriptor_t fd, page_index_t start_page_index, uint64_t pages_count, void const* source_buffer, DbConfig const* config)
 {
-    return overlapped_page_io(fd, page_index, const_cast<void*>(source_buffer), config, true);
+    return overlapped_pages_io(fd, start_page_index, pages_count, const_cast<void*>(source_buffer), config, true);
+}
+
+[[nodiscard]] bool read_page_from_file(file_descriptor_t fd, page_index_t page_index, void* dest_buffer, DbConfig const* config)
+{
+    return overlapped_pages_io(fd, page_index, 1, dest_buffer, config, false);
+}
+
+[[nodiscard]] bool write_page_to_file(file_descriptor_t fd, page_index_t page_index, void const* source_buffer, DbConfig const* config)
+{
+    return overlapped_pages_io(fd, page_index, 1, const_cast<void*>(source_buffer), config, true);
 }
 
 bool file_exists(const char* path)
@@ -342,15 +421,19 @@ bool file_exists(const char* path)
     return (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY));
 }
 
-bool resize_file(file_descriptor_t fd, uint64_t page_count, DbConfig const* config)
+[[nodiscard]] bool resize_file(file_descriptor_t fd, uint64_t page_count, DbConfig const* config)
 {
     LARGE_INTEGER li;
     li.QuadPart = (LONGLONG)(page_count * config->page_size);
     return SetFilePointerEx(fd, li, NULL, FILE_BEGIN) && SetEndOfFile(fd);
 }
 
-bool apply_wal_frame_payload(file_descriptor_t fd, WalFrameHeader const* hdr, uint8_t const* payload, uint64_t payload_size, DbConfig const* config)
+// out_io_failed distinguishes corrupt WAL payload (false + out_io_failed=false) from disk write error (false + out_io_failed=true).
+[[nodiscard]] bool apply_wal_frame_payload(file_descriptor_t fd, WalFrameHeader const* hdr, uint8_t const* payload, uint64_t payload_size, DbConfig const* config, bool* out_io_failed = nullptr)
 {
+    if (out_io_failed != nullptr)
+        *out_io_failed = false;
+
     if (hdr->magic != WAL_FRAME_MAGIC)
         return false;
 
@@ -365,7 +448,11 @@ bool apply_wal_frame_payload(file_descriptor_t fd, WalFrameHeader const* hdr, ui
         return false;
 
     if (!resize_file(fd, hdr->total_pages_count, config))
+    {
+        if (out_io_failed != nullptr)
+            *out_io_failed = true;
         return false;
+    }
 
     auto indices = (uint64_t const*)payload;
     auto contents = (uint8_t const*)(&indices[hdr->diff_pages_count]);
@@ -375,7 +462,11 @@ bool apply_wal_frame_payload(file_descriptor_t fd, WalFrameHeader const* hdr, ui
         if (indices[i] < hdr->total_pages_count)
         {
             if (!write_page_to_file(fd, indices[i], &contents[i * config->page_size], config))
+            {
+                if (out_io_failed != nullptr)
+                    *out_io_failed = true;
                 return false;
+            }
         }
     }
 
@@ -475,8 +566,8 @@ struct RingBuffer
     }
 
     bool is_empty() const { return count == 0; }
-    T& front() { return entries[head]; }
-    T const& front() const { return entries[head]; }
+    T& front() { assert(count > 0); return entries[head]; }
+    T const& front() const { assert(count > 0); return entries[head]; }
     T& at(uint64_t index) { assert(index < count); return entries[(head + index) % capacity]; }
     T const& at(uint64_t index) const { assert(index < count); return entries[(head + index) % capacity]; }
 
@@ -511,6 +602,7 @@ template<typename T>
 struct StableArena_BufferNode
 {
     PotentiallyAtomic<uint64_t> len;
+    uint64_t capacity;
     T* buffer;
     StableArena_BufferNode* previous_node;
 };
@@ -526,11 +618,7 @@ struct StableArena
         assert(max_capacity_per_node > 0);
         return {
             .capacity_per_node = max_capacity_per_node,
-            .last_node = PotentiallyAtomic<StableArena_BufferNode<T>*>::create(new StableArena_BufferNode<T>{
-                .len = 0,
-                .buffer = new T[max_capacity_per_node],
-                .previous_node = nullptr,
-            }),
+            .last_node = PotentiallyAtomic<StableArena_BufferNode<T>*>::create(nullptr),
         };
     }
 
@@ -561,21 +649,44 @@ struct StableArena
 
     T* concurrent_alloc_many(uint64_t requested_count)
     {
-        assert(requested_count <= capacity_per_node);
+        assert(capacity_per_node > 0);
+        assert(requested_count > 0);
+
+        // Oversized allocations get a dedicated exact-size node directly (avoids temp buffer + memcpy)
+        if (requested_count > capacity_per_node)
+        {
+            auto* big_node = new StableArena_BufferNode<T>{
+                .len = PotentiallyAtomic<uint64_t>::create(requested_count),
+                .capacity = requested_count,
+                .buffer = new T[requested_count],
+                .previous_node = nullptr,
+            };
+
+            auto expected = last_node.acquire();
+            do
+            {
+                big_node->previous_node = expected;
+            } while (!last_node.cas_strong(&expected, big_node));
+
+            return big_node->buffer;
+        }
 
         while (true)
         {
             auto node = last_node.acquire();
-            auto offset = node->len.load_relaxed();
-
-            while (offset + requested_count <= capacity_per_node)
+            if (node != nullptr)
             {
-                if (node->len.cas_weak_relaxed(&offset, offset + requested_count))
-                    return &node->buffer[offset];
+                auto offset = node->len.load_relaxed();
+                while (offset + requested_count <= node->capacity)
+                {
+                    if (node->len.cas_weak_relaxed(&offset, offset + requested_count))
+                        return &node->buffer[offset];
+                }
             }
 
             auto* new_node = new StableArena_BufferNode<T>{
-                .len = 0,
+                .len = PotentiallyAtomic<uint64_t>::create(0),
+                .capacity = capacity_per_node,
                 // TODO: take a per-thread custom allocator for each node's buffer
                 .buffer = new T[capacity_per_node],
                 .previous_node = node
@@ -591,20 +702,44 @@ struct StableArena
 
     T* non_concurrent_alloc_many(uint64_t requested_count)
     {
-        assert(requested_count <= capacity_per_node);
-        assert(last_node.raw() != nullptr);
+        assert(capacity_per_node > 0);
+        assert(requested_count > 0);
 
-        if (last_node->len.raw() + requested_count > capacity_per_node)
+        auto* top = last_node.raw();
+        if (requested_count > capacity_per_node)
         {
-            last_node = PotentiallyAtomic<StableArena_BufferNode<T>*>::create(new StableArena_BufferNode<T>{
-                .len = 0,
-                .buffer = new T[capacity_per_node],
-                .previous_node = last_node.raw()
-                });
+            auto* big_node = new StableArena_BufferNode<T>{
+                .len = PotentiallyAtomic<uint64_t>::create(requested_count),
+                .capacity = requested_count,
+                .buffer = new T[requested_count],
+                .previous_node = nullptr,
+            };
+            if (top == nullptr)
+            {
+                last_node.store_relaxed(big_node);
+            }
+            else
+            {
+                // Keep active top node in place so its remaining tail capacity is not wasted
+                big_node->previous_node = top->previous_node;
+                top->previous_node = big_node;
+            }
+            return big_node->buffer;
         }
 
-        auto ptr = &last_node->buffer[last_node->len.raw()];
-        *last_node->len.raw_mut() += requested_count;
+        if (top == nullptr || top->len.raw() + requested_count > top->capacity)
+        {
+            top = new StableArena_BufferNode<T>{
+                .len = PotentiallyAtomic<uint64_t>::create(0),
+                .capacity = capacity_per_node,
+                .buffer = new T[capacity_per_node],
+                .previous_node = top
+            };
+            last_node.store_relaxed(top);
+        }
+
+        auto ptr = &top->buffer[top->len.raw()];
+        *top->len.raw_mut() += requested_count;
         return ptr;
     }
 };
@@ -627,6 +762,19 @@ struct DirtyPageMap
     {
         uint64_t h = key * 11400714819323198485ULL;
         return h ^ (h >> 32);
+    }
+
+    void clear()
+    {
+        if (slots == nullptr || count == 0)
+            return;
+
+        for (uint64_t i = 0; i < capacity; i++)
+        {
+            slots[i].key = EMPTY_KEY;
+            slots[i].value = nullptr;
+        }
+        count = 0;
     }
 
     void drop()
@@ -782,6 +930,61 @@ struct WalCommitEntry
     uint64_t diff_pages_count;
 };
 
+struct DbCommitInfo
+{
+    bool has_committed = false;
+    epoch_t epoch = 0;
+    uint64_t timestamp_unix_ns = 0;
+    uint64_t duration_ns = 0;
+    uint64_t modified_pages_count = 0;
+    uint64_t inherited_dirty_pages_count = 0;
+    uint64_t total_pages_count = 0;
+    int64_t pages_delta = 0;
+    uint64_t wal_frame_bytes = 0;
+    uint64_t dirty_arenas_count = 0;
+    bool durability_enforced = false;
+};
+
+struct DbCheckpointInfo
+{
+    bool has_checkpointed = false;
+    uint64_t timestamp_unix_ns = 0;
+    uint64_t duration_ns = 0;
+    epoch_t checkpointed_epoch = 0;
+    uint64_t frames_checkpointed = 0;
+    uint64_t pages_written = 0;
+    uint64_t uncheckpointed_frames_remaining = 0;
+    uint64_t uncheckpointed_pages_remaining = 0;
+    uint64_t wal_bytes_remaining = 0;
+    bool wal_file_reset = false;
+    bool forced = false;
+};
+
+template<typename T>
+struct LockedSnapshot
+{
+    static_assert(std::is_trivially_copyable_v<T>);
+    PotentiallyAtomic<bool> locked = PotentiallyAtomic<bool>::create(false);
+    T data = {};
+
+    void store(T const& value)
+    {
+        while (locked.swap_acquire(true))
+            std::this_thread::yield();
+        data = value;
+        locked.release(false);
+    }
+
+    T load()
+    {
+        while (locked.swap_acquire(true))
+            std::this_thread::yield();
+        T copy = data;
+        locked.release(false);
+        return copy;
+    }
+};
+
 struct Root
 {
     epoch_t epoch_stamp = 0;
@@ -798,9 +1001,9 @@ struct Root
         return {
             .epoch_stamp = epoch_stamp,
             .count = count,
-            .refs = new page_ref_t[count],
-            .flags = new atomic_page_flag_t[count](), // PageFlag::not_loaded == 0
-            .modified_epochs = new epoch_t[count],
+            .refs = count > 0 ? new page_ref_t[count] : nullptr,
+            .flags = count > 0 ? new atomic_page_flag_t[count]() : nullptr, // PageFlag::not_loaded == 0
+            .modified_epochs = count > 0 ? new epoch_t[count] : nullptr,
             .dirty_indices = {},
             .clean_arena = StableArena<uint8_t>::create(config->page_size * config->initial_pages_capacity_reader),
         };
@@ -811,9 +1014,9 @@ struct Root
         return {
             .epoch_stamp = epoch_stamp,
             .count = pages_count,
-            .refs = new page_ref_t[pages_count],
-            .flags = new atomic_page_flag_t[pages_count](), // PageFlag::not_loaded == 0
-            .modified_epochs = new epoch_t[pages_count],
+            .refs = pages_count > 0 ? new page_ref_t[pages_count] : nullptr,
+            .flags = pages_count > 0 ? new atomic_page_flag_t[pages_count]() : nullptr, // PageFlag::not_loaded == 0
+            .modified_epochs = pages_count > 0 ? new epoch_t[pages_count] : nullptr,
             .dirty_indices = Arena<page_index_t>::create(expected_dirty_count),
             // Clean arena holds only reader-loaded pages; dirty pages live in Db::dirty_arenas
             .clean_arena = StableArena<uint8_t>::create(config->page_size * config->initial_pages_capacity_reader),
@@ -822,9 +1025,6 @@ struct Root
 
     void drop()
     {
-        if (refs == nullptr)
-            return;
-
         delete[] refs;
         delete[] flags;
         delete[] modified_epochs;
@@ -851,34 +1051,46 @@ struct TrxR
     Db* db_ref;
     thread_id_t thread_id;
 
-    void load_page(page_index_t page_index);
+    // Returns false on I/O failure.
+    [[nodiscard]] bool preload_page(page_index_t page_index);
+    // Preloads [page_index, page_index + pages_count) (pages_count must be >= 1); returns false on I/O failure.
+    [[nodiscard]] bool preload_pages(page_index_t page_index, uint64_t pages_count);
 
-    uint8_t const* get_page(page_index_t page_index)
+    // Returns nullptr on I/O failure.
+    [[nodiscard]] uint8_t const* get_page(page_index_t page_index)
     {
+        assert(root != nullptr);
         assert(page_index < root->count);
         auto flag = &root->flags[page_index];
 
-        auto current = flag->acquire();
-        if (current >= PageFlag::loaded)
-            return root->refs[page_index];
-
-        auto expected = PageFlag::not_loaded;
-        if (flag->cas_strong_acquire(&expected, PageFlag::loading))
+        for (;;)
         {
-            load_page(page_index);
-            flag->release(PageFlag::loaded);
-            flag->notify_all();
-            return root->refs[page_index];
+            auto current = flag->acquire();
+            if (current >= PageFlag::loaded)
+                return root->refs[page_index];
+
+            auto expected = PageFlag::not_loaded;
+            if (flag->cas_strong_acquire(&expected, PageFlag::loading))
+            {
+                if (!preload_page(page_index))
+                {
+                    flag->release(PageFlag::not_loaded);
+                    flag->notify_all();
+                    return nullptr;
+                }
+                flag->release(PageFlag::loaded);
+                flag->notify_all();
+                return root->refs[page_index];
+            }
+
+            while (flag->acquire() == PageFlag::loading)
+                flag->wait(PageFlag::loading);
         }
-
-        while (flag->acquire() == PageFlag::loading)
-            flag->wait(PageFlag::loading);
-
-        return root->refs[page_index];
     }
 
     uint64_t pages_count() const
     {
+        assert(root != nullptr);
         return root->count;
     }
 
@@ -903,13 +1115,20 @@ struct TrxW
 
     static TrxW create(TrxR trx_r);
 
+    // Preloads clean pages in [page_index, page_index + pages_count) (pages_count >= 1); returns false on I/O failure.
+    [[nodiscard]] bool preload_pages(page_index_t page_index, uint64_t pages_count);
+    // Preloads mutable dirty pages in [page_index, page_index + pages_count) (pages_count >= 1); returns false on I/O failure.
+    [[nodiscard]] bool preload_mut_pages(page_index_t page_index, uint64_t pages_count);
+
     uint64_t pages_count() const
     {
+        assert(status == TrxW_Status::Open);
         return current_pages_count;
     }
 
     uint64_t file_size() const
     {
+        assert(status == TrxW_Status::Open);
         return current_pages_count * page_size();
     }
 
@@ -922,14 +1141,17 @@ struct TrxW
 
     page_ref_t alloc_dirty_page()
     {
+        assert(status == TrxW_Status::Open);
         if (dirty_arena.capacity_per_node == 0)
             dirty_arena = StableArena<uint8_t>::create(page_size() * db_config()->initial_pages_capacity_writer);
 
         return (page_ref_t)dirty_arena.non_concurrent_alloc_many(page_size());
     }
 
-    uint8_t const* get_page(page_index_t page_index)
+    // Returns nullptr on I/O failure.
+    [[nodiscard]] uint8_t const* get_page(page_index_t page_index)
     {
+        assert(status == TrxW_Status::Open);
         assert(page_index < current_pages_count);
         if (auto dirty_page = dirty_pages.find(page_index))
             return *dirty_page;
@@ -937,13 +1159,18 @@ struct TrxW
         return trx_r.get_page(page_index);
     }
 
-    uint8_t* get_mut_page(page_index_t page_index)
+    // Returns nullptr on I/O failure.
+    [[nodiscard]] uint8_t* get_mut_page(page_index_t page_index)
     {
+        assert(status == TrxW_Status::Open);
         assert(page_index < current_pages_count);
         if (auto dirty_page = dirty_pages.find(page_index))
             return *dirty_page;
 
         auto real_page = trx_r.get_page(page_index);
+        if (real_page == nullptr)
+            return nullptr;
+
         auto diff_page = alloc_dirty_page();
         std::copy_n(real_page, page_size(), diff_page);
         dirty_pages.insert(page_index, diff_page);
@@ -952,18 +1179,21 @@ struct TrxW
 
     page_index_t push_page()
     {
+        assert(status == TrxW_Status::Open);
         modify_file_size(file_size() + page_size());
         return current_pages_count - 1;
     }
 
     void pop_page()
     {
+        assert(status == TrxW_Status::Open);
         assert(current_pages_count > 0);
         modify_file_size(file_size() - page_size());
     }
 
     void modify_file_size(uint64_t new_file_size)
     {
+        assert(status == TrxW_Status::Open);
         assert(new_file_size % page_size() == 0);
 
         auto previous_pages_count = current_pages_count;
@@ -989,18 +1219,9 @@ struct TrxW
         }
     }
 
-    void abort()
-    {
-        if (status == TrxW_Status::Open)
-        {
-            status = TrxW_Status::Aborted;
-            trx_r.close();
-            dirty_pages.drop();
-            dirty_arena.drop();
-        }
-    }
-
-    void close();
+    void abort();
+    // Returns false if commit failed or transaction was not Open.
+    [[nodiscard]] bool close();
 };
 
 
@@ -1036,7 +1257,7 @@ struct ThreadMap
                     .current_epoch = PotentiallyAtomic<epoch_t>::create(EPOCH_NONE),
                     .root_in_use = PotentiallyAtomic<Root*>::create(nullptr)
                 }
-            };
+        };
 
         return {
             .count = config->threads_count,
@@ -1087,7 +1308,7 @@ struct RootsPool
             {
                 auto root_ref = &node->buffer[i];
 
-                if (root_ref->refs == nullptr)
+                if (root_ref->epoch_stamp == 0)
                 {
                     if (reusable_root == nullptr)
                         reusable_root = root_ref;
@@ -1107,6 +1328,7 @@ struct RootsPool
                 if (!root_ref_is_still_in_use)
                 {
                     root_ref->drop();
+                    root_ref->epoch_stamp = 0;
                     if (reusable_root == nullptr)
                         reusable_root = root_ref;
                 }
@@ -1166,6 +1388,7 @@ struct WalWorker
     std::condition_variable cv_space;
     RingBuffer<WalJob> queue = {};
     bool failed = false;
+    bool shutdown_checkpoint_failed = false;
     bool stop_requested = false;
     std::thread thread;
 
@@ -1189,7 +1412,7 @@ struct WalWorker
         cv_work.notify_one();
     }
 
-    bool wait_for_receipt(WalCommitReceipt* receipt)
+    [[nodiscard]] bool wait_for_receipt(WalCommitReceipt* receipt)
     {
         std::unique_lock<std::mutex> lock(mutex);
         cv_done.wait(lock, [&]() {
@@ -1198,7 +1421,7 @@ struct WalWorker
         return receipt->ok;
     }
 
-    void shutdown_and_destroy();
+    [[nodiscard]] bool shutdown_and_destroy();
 };
 
 struct Db
@@ -1213,6 +1436,7 @@ struct Db
     uint64_t wal_write_offset = 0;
     RingBuffer<WalCommitEntry> wal_registry = {};
     Arena<uint8_t> wal_io_buffer = {};
+    DirtyPageMap wal_checkpoint_dedup_map = {};
     PotentiallyAtomic<epoch_t> checkpointed_epoch = PotentiallyAtomic<epoch_t>::create(0);
     PotentiallyAtomic<bool> wal_failed = PotentiallyAtomic<bool>::create(false);
     uint64_t wal_pending_pages = 0;
@@ -1220,13 +1444,31 @@ struct Db
 
     RootsPool roots_pool = {};
     PotentiallyAtomic<Root*> root = PotentiallyAtomic<Root*>::create(nullptr);
-    PotentiallyAtomic<epoch_t> epoch = PotentiallyAtomic<epoch_t>::create(0);
+    PotentiallyAtomic<epoch_t> epoch = PotentiallyAtomic<epoch_t>::create(1);
 
     ThreadMap thread_map = {};
     RingBuffer<DirtyArenaEntry> dirty_arenas = {};
 
-    static Db open(char const* filename, DbConfig config)
+    LockedSnapshot<DbCommitInfo> last_commit_snapshot = {};
+    LockedSnapshot<DbCheckpointInfo> last_checkpoint_snapshot = {};
+
+#ifndef NDEBUG
+    PotentiallyAtomic<bool> debug_writer_active = PotentiallyAtomic<bool>::create(false);
+#endif
+
+    // Returns std::nullopt if opening or crash recovery fails.
+    [[nodiscard]] static std::optional<Db> open(char const* filename, DbConfig config)
     {
+        if (filename == nullptr || filename[0] == '\0')
+            return std::nullopt;
+
+        assert(config.page_size > 0 && config.page_size <= MAXDWORD);
+        assert(config.initial_pages_capacity_reader > 0);
+        assert(config.initial_pages_capacity_writer > 0);
+        assert(config.initial_roots_pool_capacity > 0);
+        assert(config.postfix_for_wal_file != nullptr);
+        assert(config.threads_count > 0);
+
         auto master_file_existed_before_opening_fd = file_exists(filename);
         auto fd = CreateFileA(
             filename,
@@ -1237,12 +1479,19 @@ struct Db
             FILE_FLAG_OVERLAPPED,
             NULL
         );
+        if (fd == INVALID_HANDLE_VALUE)
+            return std::nullopt;
 
-        auto wal_filename_len = strlen(filename) + strlen(config.postfix_for_wal_file);
+        auto filename_len = strlen(filename);
+        auto filename_copy = new char[filename_len + 1];
+        std::copy_n(filename, filename_len + 1, filename_copy);
+
+        auto wal_filename_len = filename_len + strlen(config.postfix_for_wal_file);
         auto wal_filename = new char[wal_filename_len + 1];
         snprintf(wal_filename, wal_filename_len + 1, "%s%s", filename, config.postfix_for_wal_file);
 
         auto wal_io_buffer = Arena<uint8_t>::create(config.page_size * 4);
+        bool recovery_io_failed = false;
 
         if (file_exists(wal_filename))
         {
@@ -1258,7 +1507,11 @@ struct Db
                     NULL
                 );
 
-                if (recovery_wal_fd != INVALID_HANDLE_VALUE)
+                if (recovery_wal_fd == INVALID_HANDLE_VALUE)
+                {
+                    recovery_io_failed = true;
+                }
+                else
                 {
                     LARGE_INTEGER wal_size_li;
                     uint64_t wal_file_size = GetFileSizeEx(recovery_wal_fd, &wal_size_li) ? (uint64_t)wal_size_li.QuadPart : 0;
@@ -1291,8 +1544,13 @@ struct Db
                         if (!read_exact(recovery_wal_fd, payload, payload_size))
                             break;
 
-                        if (!apply_wal_frame_payload(fd, &hdr, payload, payload_size, &config))
+                        bool frame_io_failed = false;
+                        if (!apply_wal_frame_payload(fd, &hdr, payload, payload_size, &config, &frame_io_failed))
+                        {
+                            if (frame_io_failed)
+                                recovery_io_failed = true;
                             break;
+                        }
 
                         prev_epoch = hdr.epoch;
                         has_prev_epoch = true;
@@ -1301,27 +1559,47 @@ struct Db
                     }
 
                     CloseHandle(recovery_wal_fd);
-                    if (replayed_any)
-                        FlushFileBuffers(fd);
+                    if (!recovery_io_failed && replayed_any)
+                    {
+                        if (!FlushFileBuffers(fd))
+                            recovery_io_failed = true;
+                    }
                 }
+            }
+
+            if (recovery_io_failed)
+            {
+                CloseHandle(fd);
+                wal_io_buffer.drop();
+                delete[] wal_filename;
+                delete[] filename_copy;
+                return std::nullopt;
             }
 
             DeleteFileA(wal_filename);
         }
 
         LARGE_INTEGER file_size_result;
-        GetFileSizeEx(fd, &file_size_result);
+        if (!GetFileSizeEx(fd, &file_size_result))
+        {
+            CloseHandle(fd);
+            wal_io_buffer.drop();
+            delete[] wal_filename;
+            delete[] filename_copy;
+            return std::nullopt;
+        }
         auto file_size = (uint64_t)file_size_result.QuadPart;
+        assert(file_size % config.page_size == 0);
 
-        auto starting_epoch = PotentiallyAtomic<epoch_t>::create(0);
+        auto starting_epoch = PotentiallyAtomic<epoch_t>::create(1);
         auto thread_map = ThreadMap::create(&config);
         auto roots_pool = RootsPool::create(&config);
         auto first_root = roots_pool.alloc_root(&thread_map);
         *first_root = Root::create(starting_epoch.increment(), file_size, &config);
 
-        return {
+        return Db{
             .config = config,
-            .filename = filename,
+            .filename = filename_copy,
             .fd = fd,
             .wal_filename = wal_filename,
             .wal_fd = INVALID_HANDLE_VALUE,
@@ -1338,6 +1616,16 @@ struct Db
             .thread_map = thread_map,
             .dirty_arenas = RingBuffer<DirtyArenaEntry>::create(config.initial_wal_registry_capacity),
         };
+    }
+
+    DbCommitInfo last_commit_info()
+    {
+        return last_commit_snapshot.load();
+    }
+
+    DbCheckpointInfo last_checkpoint_info()
+    {
+        return last_checkpoint_snapshot.load();
     }
 
     void ensure_wal_worker_started()
@@ -1379,29 +1667,42 @@ struct Db
 
     uint64_t file_size()
     {
+        assert(is_filedescriptor_valid());
         return root.acquire()->count * config.page_size;
     }
 
-    void close()
+    // Returns false if final checkpoint/flush/close failed.
+    [[nodiscard]] bool close()
     {
+#ifndef NDEBUG
+        assert(!debug_writer_active.load_seq_cst() && "TrxW still open during Db::close");
+        for (uint64_t i = 0; i < thread_map.count; i++)
+            assert(thread_map.buffer[i].aligned_value.root_in_use.load_seq_cst() == nullptr && "TrxR still open during Db::close");
+#endif
+
+        bool close_ok = true;
         if (wal_worker != nullptr)
         {
-            wal_worker->shutdown_and_destroy();
+            if (!wal_worker->shutdown_and_destroy())
+                close_ok = false;
             wal_worker = nullptr;
         }
         else if (is_filedescriptor_valid() && !wal_failed.acquire())
         {
-            checkpoint_wal(true);
+            if (!checkpoint_wal(true))
+                close_ok = false;
         }
 
         if (is_filedescriptor_valid())
         {
-            FlushFileBuffers(fd);
-            CloseHandle(fd);
+            if (!FlushFileBuffers(fd))
+                close_ok = false;
+            if (!CloseHandle(fd))
+                close_ok = false;
             fd = INVALID_HANDLE_VALUE;
         }
 
-        bool wal_clean = wal_registry.is_empty() && !wal_failed.acquire();
+        bool wal_clean = close_ok && wal_registry.is_empty() && !wal_failed.acquire();
 
         root.store_relaxed(nullptr);
         roots_pool.drop();
@@ -1409,10 +1710,12 @@ struct Db
         thread_map.drop();
         wal_registry.drop();
         wal_io_buffer.drop();
+        wal_checkpoint_dedup_map.drop();
 
         if (wal_fd != INVALID_HANDLE_VALUE)
         {
-            CloseHandle(wal_fd);
+            if (!CloseHandle(wal_fd))
+                close_ok = false;
             wal_fd = INVALID_HANDLE_VALUE;
         }
 
@@ -1423,6 +1726,14 @@ struct Db
             delete[] wal_filename;
             wal_filename = nullptr;
         }
+
+        if (filename != nullptr)
+        {
+            delete[] filename;
+            filename = nullptr;
+        }
+
+        return close_ok;
     }
 
     bool is_filedescriptor_valid() const
@@ -1442,7 +1753,7 @@ struct Db
         return min_epoch;
     }
 
-    bool ensure_wal_fd()
+    [[nodiscard]] bool ensure_wal_fd()
     {
         if (wal_fd != INVALID_HANDLE_VALUE)
             return true;
@@ -1460,7 +1771,7 @@ struct Db
         return wal_fd != INVALID_HANDLE_VALUE;
     }
 
-    bool reset_wal_file()
+    [[nodiscard]] bool reset_wal_file()
     {
         if (wal_fd == INVALID_HANDLE_VALUE)
             return true;
@@ -1472,7 +1783,7 @@ struct Db
         return true;
     }
 
-    bool append_wal_commit(epoch_t commit_epoch, uint64_t total_pages_count, DirtyPageMap const* dirty_pages)
+    [[nodiscard]] bool append_wal_commit(epoch_t commit_epoch, uint64_t total_pages_count, DirtyPageMap const* dirty_pages)
     {
         if (!ensure_wal_fd())
             return false;
@@ -1521,7 +1832,10 @@ struct Db
         }
 
         if (config.enforce_commit_durability)
-            FlushFileBuffers(wal_fd);
+        {
+            if (!FlushFileBuffers(wal_fd))
+                return false;
+        }
 
         wal_write_offset += frame_size;
         wal_pending_pages += diff_pages_count;
@@ -1535,10 +1849,11 @@ struct Db
         return true;
     }
 
-    void checkpoint_wal(bool force_all = false)
+    // Returns false on I/O or WAL validation failure.
+    [[nodiscard]] bool checkpoint_wal(bool force_all = false)
     {
         if (wal_registry.is_empty())
-            return;
+            return true;
 
         epoch_t limit = force_all ? EPOCH_NONE : min_active_epoch();
 
@@ -1557,19 +1872,30 @@ struct Db
         }
 
         if (batch_count == 0)
-            return;
+            return true;
+
+        uint64_t t0 = now_qpc_ticks();
 
         // Single contiguous read for all frames in the batch
         wal_io_buffer.count = 0;
         auto batch_buf = wal_io_buffer.alloc_many(batch_bytes);
 
         if (!seek_file(wal_fd, batch_start_offset) || !read_exact(wal_fd, batch_buf, batch_bytes))
-            return;
+            return false;
+
+        wal_checkpoint_dedup_map.clear();
+
+        uint64_t valid_count = 0;
+        uint64_t final_total_pages = 0;
+        uint64_t prev_total_pages = 0;
+        bool has_prev_total = false;
+        epoch_t last_epoch = 0;
+        uint64_t entry_size = sizeof(uint64_t) + config.page_size;
 
         uint64_t cursor = 0;
         for (uint64_t i = 0; i < batch_count; i++)
         {
-            auto entry = wal_registry.front();
+            auto const& entry = wal_registry.at(i);
             auto frame_buf = batch_buf + cursor;
             cursor += entry.frame_size;
 
@@ -1577,30 +1903,102 @@ struct Db
                 break;
 
             auto hdr = (WalFrameHeader const*)frame_buf;
-            if (hdr->epoch != entry.epoch)
+            if (hdr->magic != WAL_FRAME_MAGIC || hdr->epoch != entry.epoch)
                 break;
 
             auto payload = frame_buf + sizeof(WalFrameHeader);
             uint64_t payload_size = entry.frame_size - sizeof(WalFrameHeader);
-            if (!apply_wal_frame_payload(fd, hdr, payload, payload_size, &config))
+            if (entry_size == 0 || hdr->diff_pages_count > payload_size / entry_size)
                 break;
 
-            wal_pending_pages -= entry.diff_pages_count;
-            wal_registry.pop_front();
-            checkpointed_epoch.release(entry.epoch);
+            if (hdr->diff_pages_count * entry_size != payload_size)
+                break;
+
+            if (compute_wal_frame_checksum(hdr, payload, payload_size) != hdr->checksum)
+                break;
+
+            if (has_prev_total && hdr->total_pages_count < prev_total_pages)
+                wal_checkpoint_dedup_map.erase_if_gte(hdr->total_pages_count);
+
+            auto indices = (uint64_t const*)payload;
+            auto contents = (uint8_t const*)(&indices[hdr->diff_pages_count]);
+            for (uint64_t p = 0; p < hdr->diff_pages_count; p++)
+            {
+                if (indices[p] < hdr->total_pages_count)
+                    wal_checkpoint_dedup_map.insert(indices[p], const_cast<uint8_t*>(&contents[p * config.page_size]));
+            }
+
+            final_total_pages = hdr->total_pages_count;
+            prev_total_pages = hdr->total_pages_count;
+            has_prev_total = true;
+            last_epoch = hdr->epoch;
+            valid_count++;
         }
 
-        if (wal_registry.is_empty() && wal_write_offset > 0)
+        if (valid_count == 0)
+            return false;
+
+        if (!resize_file(fd, final_total_pages, &config))
+            return false;
+
+        uint64_t unique_pages_written = 0;
+        for (uint64_t s = 0; s < wal_checkpoint_dedup_map.capacity; s++)
         {
-            if (config.enforce_commit_durability)
-                FlushFileBuffers(fd);
-
-            reset_wal_file();
+            auto const& slot = wal_checkpoint_dedup_map.slots[s];
+            if (slot.key != DirtyPageMap::EMPTY_KEY && slot.key < final_total_pages)
+            {
+                if (!write_page_to_file(fd, slot.key, slot.value, &config))
+                    return false;
+                unique_pages_written++;
+            }
         }
+
+        bool will_reset = (valid_count == wal_registry.count && wal_write_offset > 0);
+        if (will_reset)
+        {
+            // Must flush master file before truncating WAL, even when enforce_commit_durability is false
+            if (!FlushFileBuffers(fd))
+                return false;
+        }
+
+        for (uint64_t i = 0; i < valid_count; i++)
+        {
+            wal_pending_pages -= wal_registry.front().diff_pages_count;
+            wal_registry.pop_front();
+        }
+        checkpointed_epoch.release(last_epoch);
+
+        bool wal_reset = false;
+        if (will_reset)
+        {
+            if (!reset_wal_file())
+                return false;
+            wal_reset = true;
+        }
+
+        uint64_t t1 = now_qpc_ticks();
+        last_checkpoint_snapshot.store({
+            .has_checkpointed = true,
+            .timestamp_unix_ns = now_unix_ns(),
+            .duration_ns = qpc_ticks_to_ns(t1 - t0),
+            .checkpointed_epoch = last_epoch,
+            .frames_checkpointed = valid_count,
+            .pages_written = unique_pages_written,
+            .uncheckpointed_frames_remaining = wal_registry.count,
+            .uncheckpointed_pages_remaining = wal_pending_pages,
+            .wal_bytes_remaining = wal_write_offset,
+            .wal_file_reset = wal_reset,
+            .forced = force_all,
+            });
+
+        return (valid_count == batch_count);
     }
 
     TrxR trx_r(thread_id_t thread_id)
     {
+        assert(is_filedescriptor_valid());
+        assert(thread_id < thread_map.count);
+
         auto slot = &thread_map.buffer[thread_id].aligned_value;
         assert(slot->root_in_use.load_relaxed() == nullptr); // catch overlapping txns on same thread_id
 
@@ -1628,6 +2026,12 @@ struct Db
 
     TrxW trx_w(thread_id_t thread_id)
     {
+        assert(is_filedescriptor_valid());
+        assert(thread_id < thread_map.count);
+#ifndef NDEBUG
+        bool expected = false;
+        assert(debug_writer_active.cas_strong(&expected, true) && "concurrent TrxW is not allowed");
+#endif
         return TrxW::create(trx_r(thread_id));
     }
 };
@@ -1660,8 +2064,8 @@ void WalWorker::run()
 
         if (job.kind == WalJobKind::Shutdown)
         {
-            if (!failed)
-                db_ref->checkpoint_wal(true);
+            if (!failed && !db_ref->checkpoint_wal(true))
+                shutdown_checkpoint_failed = true;
             break;
         }
 
@@ -1689,24 +2093,106 @@ void WalWorker::run()
         }
 
         if (ok && db_ref->should_checkpoint_wal())
-            db_ref->checkpoint_wal(false);
+        {
+            if (!db_ref->checkpoint_wal(false))
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                failed = true;
+                db_ref->wal_failed.release(true);
+            }
+        }
     }
 }
 
-void WalWorker::shutdown_and_destroy()
+[[nodiscard]] bool WalWorker::shutdown_and_destroy()
 {
     enqueue({ .kind = WalJobKind::Shutdown }, 0);
     if (thread.joinable())
         thread.join();
+    bool ok = !failed && !shutdown_checkpoint_failed;
     queue.drop();
     delete this;
+    return ok;
 }
 
 
-void TrxR::load_page(page_index_t page_index)
+[[nodiscard]] bool TrxR::preload_page(page_index_t page_index)
 {
     root->alloc_clean_page(page_index, db_config());
-    read_page_from_file(db_ref->fd, page_index, (void*)root->refs[page_index], db_config());
+    return read_page_from_file(db_ref->fd, page_index, (void*)root->refs[page_index], db_config());
+}
+
+[[nodiscard]] bool TrxR::preload_pages(page_index_t page_index, uint64_t pages_count)
+{
+    assert(root != nullptr);
+    assert(pages_count >= 1);
+    assert(page_index <= root->count && pages_count <= root->count - page_index);
+
+    uint64_t ps = page_size();
+    uint64_t end = page_index + pages_count;
+    uint64_t max_io_pages = std::max<uint64_t>(1, (uint64_t)MAXDWORD / ps);
+
+    for (uint64_t p = page_index; p < end; )
+    {
+        auto flag = &root->flags[p];
+        auto current = flag->acquire();
+        if (current >= PageFlag::loaded)
+        {
+            p++;
+            continue;
+        }
+
+        if (current == PageFlag::loading)
+        {
+            while (flag->acquire() == PageFlag::loading)
+                flag->wait(PageFlag::loading);
+            continue;
+        }
+
+        uint64_t run_start = p;
+        uint64_t run_end = p;
+        while (run_end < end)
+        {
+            auto expected = PageFlag::not_loaded;
+            if (!root->flags[run_end].cas_strong_acquire(&expected, PageFlag::loading))
+                break;
+            run_end++;
+        }
+
+        if (run_end == run_start)
+            continue;
+
+        uint64_t cur = run_start;
+        uint64_t remaining = run_end - run_start;
+        while (remaining > 0)
+        {
+            uint64_t chunk_pages = std::min(remaining, max_io_pages);
+            auto buf = (uint8_t*)root->clean_arena.concurrent_alloc_many(chunk_pages * ps);
+            if (!read_pages_from_file(db_ref->fd, cur, chunk_pages, buf, db_config()))
+            {
+                for (uint64_t k = cur; k < run_end; k++)
+                {
+                    root->flags[k].release(PageFlag::not_loaded);
+                    root->flags[k].notify_all();
+                }
+                return false;
+            }
+
+            for (uint64_t k = 0; k < chunk_pages; k++)
+            {
+                root->refs[cur + k] = buf + k * ps;
+                root->flags[cur + k].release(PageFlag::loaded);
+                root->flags[cur + k].notify_all();
+            }
+
+            cur += chunk_pages;
+            remaining -= chunk_pages;
+        }
+
+        p = run_end;
+    }
+
+    return true;
 }
 
 DbConfig const* TrxR::db_config() const
@@ -1721,8 +2207,8 @@ void TrxR::close()
 
     root = nullptr;
     auto slot = &db_ref->thread_map.buffer[thread_id].aligned_value;
-    slot->current_epoch.release(EPOCH_NONE);
-    slot->root_in_use.release(nullptr);
+    slot->current_epoch.store_seq_cst(EPOCH_NONE);
+    slot->root_in_use.store_seq_cst(nullptr);
 }
 
 TrxW TrxW::create(TrxR trx_r)
@@ -1741,10 +2227,128 @@ DbConfig const* TrxW::db_config() const
     return &trx_r.db_ref->config;
 }
 
-void TrxW::close()
+[[nodiscard]] bool TrxW::preload_pages(page_index_t page_index, uint64_t pages_count)
+{
+    assert(status == TrxW_Status::Open);
+    assert(pages_count >= 1);
+    assert(page_index <= current_pages_count && pages_count <= current_pages_count - page_index);
+
+    if (dirty_pages.count == 0)
+        return trx_r.preload_pages(page_index, pages_count);
+
+    uint64_t clean_limit = std::min(page_index + pages_count, trx_r.root->count);
+    uint64_t p = page_index;
+    while (p < clean_limit)
+    {
+        while (p < clean_limit && dirty_pages.find(p) != nullptr)
+            p++;
+        if (p >= clean_limit)
+            break;
+
+        uint64_t run_start = p;
+        while (p < clean_limit && dirty_pages.find(p) == nullptr)
+            p++;
+
+        if (!trx_r.preload_pages(run_start, p - run_start))
+            return false;
+    }
+
+    return true;
+}
+
+[[nodiscard]] bool TrxW::preload_mut_pages(page_index_t page_index, uint64_t pages_count)
+{
+    assert(status == TrxW_Status::Open);
+    assert(pages_count >= 1);
+    assert(page_index <= current_pages_count && pages_count <= current_pages_count - page_index);
+
+    auto db = trx_r.db_ref;
+    auto root = trx_r.root;
+    uint64_t ps = page_size();
+    uint64_t end = page_index + pages_count;
+    uint64_t max_io_pages = std::max<uint64_t>(1, (uint64_t)MAXDWORD / ps);
+
+    if (dirty_arena.capacity_per_node == 0)
+        dirty_arena = StableArena<uint8_t>::create(ps * db_config()->initial_pages_capacity_writer);
+
+    for (uint64_t p = page_index; p < end; )
+    {
+        if (dirty_pages.find(p) != nullptr)
+        {
+            p++;
+            continue;
+        }
+
+        assert(p < root->count);
+        auto flag = &root->flags[p];
+        auto f = flag->acquire();
+
+        if (f == PageFlag::loading)
+        {
+            while (flag->acquire() == PageFlag::loading)
+                flag->wait(PageFlag::loading);
+            continue;
+        }
+
+        if (f >= PageFlag::loaded)
+        {
+            auto diff_page = alloc_dirty_page();
+            std::copy_n(root->refs[p], ps, diff_page);
+            dirty_pages.insert(p, diff_page);
+            p++;
+            continue;
+        }
+
+        uint64_t run_start = p;
+        uint64_t run_end = p + 1;
+        while (run_end < end
+            && dirty_pages.find(run_end) == nullptr
+            && root->flags[run_end].acquire() == PageFlag::not_loaded)
+        {
+            run_end++;
+        }
+
+        uint64_t cur = run_start;
+        uint64_t remaining = run_end - run_start;
+        while (remaining > 0)
+        {
+            uint64_t chunk_pages = std::min(remaining, max_io_pages);
+            auto buf = (uint8_t*)dirty_arena.non_concurrent_alloc_many(chunk_pages * ps);
+            if (!read_pages_from_file(db->fd, cur, chunk_pages, buf, db_config()))
+                return false;
+
+            for (uint64_t k = 0; k < chunk_pages; k++)
+                dirty_pages.insert(cur + k, buf + k * ps);
+
+            cur += chunk_pages;
+            remaining -= chunk_pages;
+        }
+
+        p = run_end;
+    }
+
+    return true;
+}
+
+void TrxW::abort()
+{
+    if (status == TrxW_Status::Open)
+    {
+        status = TrxW_Status::Aborted;
+        auto db = trx_r.db_ref;
+        trx_r.close();
+        dirty_pages.drop();
+        dirty_arena.drop();
+#ifndef NDEBUG
+        db->debug_writer_active.release(false);
+#endif
+    }
+}
+
+[[nodiscard]] bool TrxW::close()
 {
     if (status != TrxW_Status::Open)
-        return;
+        return false;
 
     status = TrxW_Status::Closed;
 
@@ -1755,13 +2359,29 @@ void TrxW::close()
         trx_r.close();
         dirty_pages.drop();
         dirty_arena.drop();
-        return;
+#ifndef NDEBUG
+        db->debug_writer_active.release(false);
+#endif
+        return false;
     }
 
+    auto base_root = trx_r.root;
+    if (dirty_pages.count == 0 && current_pages_count == base_root->count)
+    {
+        trx_r.close();
+        dirty_pages.drop();
+        dirty_arena.drop();
+#ifndef NDEBUG
+        db->debug_writer_active.release(false);
+#endif
+        return true;
+    }
+
+    uint64_t t0 = now_qpc_ticks();
     db->ensure_wal_worker_started();
 
-    auto base_root = trx_r.root;
     auto new_epoch = db->epoch.increment();
+    uint64_t modified_pages_count = dirty_pages.count;
 
     if (db->config.enforce_commit_durability)
     {
@@ -1780,7 +2400,10 @@ void TrxW::close()
             trx_r.close();
             dirty_pages.drop();
             dirty_arena.drop();
-            return;
+#ifndef NDEBUG
+            db->debug_writer_active.release(false);
+#endif
+            return false;
         }
     }
 
@@ -1789,7 +2412,7 @@ void TrxW::close()
     auto new_root = db->roots_pool.alloc_root(&db->thread_map, &min_live_epoch);
     db->reclaim_dirty_arenas(min_live_epoch, observed_checkpointed);
 
-    uint64_t expected_dirty = base_root->dirty_indices.count + dirty_pages.count;
+    uint64_t expected_dirty = base_root->dirty_indices.count + modified_pages_count;
     *new_root = Root::create_for_commit(new_epoch, current_pages_count, expected_dirty, &db->config);
 
     // 1. Inherit uncheckpointed modified pages from base_root via pointer copy (no memcpy)
@@ -1813,6 +2436,7 @@ void TrxW::close()
         new_root->modified_epochs[i] = base_root->modified_epochs[i];
         new_root->dirty_indices.push(i);
     }
+    uint64_t inherited_dirty_count = new_root->dirty_indices.count;
 
     // 2. Apply pages modified by this transaction
     for (uint64_t s = 0; s < dirty_pages.capacity; s++)
@@ -1828,7 +2452,7 @@ void TrxW::close()
     }
 
     db->bump_uncheckpointed_dirty_arenas(new_epoch, observed_checkpointed);
-    if (dirty_pages.count > 0)
+    if (modified_pages_count > 0)
     {
         db->dirty_arenas.push_back({
             .created_epoch = new_epoch,
@@ -1861,4 +2485,25 @@ void TrxW::close()
             .receipt = nullptr,
             }, db->config.max_pending_wal_jobs);
     }
+
+    uint64_t t1 = now_qpc_ticks();
+    db->last_commit_snapshot.store({
+        .has_committed = true,
+        .epoch = new_epoch,
+        .timestamp_unix_ns = now_unix_ns(),
+        .duration_ns = qpc_ticks_to_ns(t1 - t0),
+        .modified_pages_count = modified_pages_count,
+        .inherited_dirty_pages_count = inherited_dirty_count,
+        .total_pages_count = current_pages_count,
+        .pages_delta = (int64_t)current_pages_count - (int64_t)base_root->count,
+        .wal_frame_bytes = sizeof(WalFrameHeader) + modified_pages_count * (sizeof(uint64_t) + db->config.page_size),
+        .dirty_arenas_count = db->dirty_arenas.count,
+        .durability_enforced = db->config.enforce_commit_durability,
+        });
+
+#ifndef NDEBUG
+    db->debug_writer_active.release(false);
+#endif
+
+    return true;
 }

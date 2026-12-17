@@ -273,12 +273,13 @@ int main()
 
 	auto db = Db::open(db_path, {
 		.page_size = PAGE_SIZE,
+		.enforce_commit_durability = ENFORCE_COMMIT_DURABILITY,
+		.threads_count = 1,
+
 		.initial_pages_capacity_reader = GRANULAR_TRX ? 4 : 256,
 		.initial_pages_capacity_writer = GRANULAR_TRX ? 4 : 256,
 		.initial_roots_pool_capacity = 5,
-		.enforce_commit_durability = ENFORCE_COMMIT_DURABILITY,
-		.threads_count = 1,
-	});
+	}).value();
 	DEFER_close(db);
 
 	std::vector<StockSlot> rehash_scratch;
