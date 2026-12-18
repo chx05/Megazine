@@ -91,6 +91,9 @@ void rehash_table(TrxW& trx, uint64_t new_capacity, std::vector<StockSlot>& scra
 	uint64_t old_capacity = old_hdr->slots_capacity;
 	uint64_t old_pages = old_capacity / SLOTS_PER_PAGE;
 
+	if (old_pages > 0 && !trx.preload_pages(1, old_pages))
+		std::exit(1);
+
 	scratch.clear();
 	scratch.reserve(old_hdr->items_count);
 
@@ -321,6 +324,8 @@ int main()
 	{
 		auto trx = db.trx_w(0);
 		DEFER_close(trx);
+		if (trx.pages_count() > 0 && !trx.preload_mut_pages(0, trx.pages_count()))
+			return 1;
 		for (uint64_t i = 0; i < orders.size(); i++)
 		{
 			if (!allocate_order(trx, orders[i]))
@@ -336,6 +341,9 @@ int main()
 		DEFER_close(trx);
 		if (trx.pages_count() > 0)
 		{
+			if (!trx.preload_pages(0, trx.pages_count()))
+				return 1;
+
 			auto hdr = (DbHeader const*)trx.get_page(0);
 			uint64_t slot_pages = hdr->slots_capacity / SLOTS_PER_PAGE;
 			all_stocks.reserve(hdr->items_count);
